@@ -2843,18 +2843,6 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         sections.onBadgeAction = { [weak self] action in
             self?.performMenuSummaryAction(action)
         }
-        sections.onBadgeToggle = { [weak self] action, isOn in
-            guard let self, action == .toggleSidecar else { return }
-            // hasTerminalStatus distinguishes a real connect/disconnect result
-            // from an "off while not connected" status refresh, so the switch
-            // does not trigger an unexpected repair on every menu rebuild.
-            if isOn {
-                let connected = SidecarConnectionMonitor.connectedDevices?.isEmpty == false
-                if !connected { self.openSidecar() }
-            } else if self.hasTerminalSidecarStatus {
-                self.sidecarEnvironmentFix()
-            }
-        }
         inlineMenuSections = sections
         let powerFlow = PowerFlowPanelView()
         powerFlow.metrics = systemMetrics
@@ -3114,7 +3102,12 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             case .openClipboard:
                 self.showClipboardHistory()
             case .toggleSidecar:
-                self.openSidecar()
+                if SidecarPilotEngine.isPipelineRunning { return }
+                if SidecarConnectionMonitor.connectedDevices?.isEmpty == false {
+                    self.disconnectSidecarFromSettings()
+                } else {
+                    self.openSidecar()
+                }
             case .showSystemDetails:
                 self.showSystemDetails()
             case .openSettings:
