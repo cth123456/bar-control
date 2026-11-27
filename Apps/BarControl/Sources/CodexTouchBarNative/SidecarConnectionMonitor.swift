@@ -19,6 +19,15 @@ enum SidecarConnectionMonitor {
             onUpdate()
         }
     }
+
+    static func refreshNow() async -> [String]? {
+        let names = await Task.detached(priority: .utility) {
+            SidecarConnectionReader.read()
+        }.value
+        connectedDevices = names
+        lastRefresh = Date()
+        return names
+    }
 }
 
 private enum SidecarConnectionReader {

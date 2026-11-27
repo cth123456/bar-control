@@ -67,6 +67,10 @@ final class MenuDetailWindowController: NSObject, NSWindowDelegate {
             let next = self.makePage(current, showsBack: !self.history.isEmpty, body: body)
             next.frame = NSRect(origin: .zero, size: current.size)
             self.window?.contentView = next
+            if current.id == "settings" {
+                self.window?.initialFirstResponder = next
+                self.window?.makeFirstResponder(next)
+            }
         }
         let window = window ?? {
             let next = NSWindow(
@@ -100,6 +104,10 @@ final class MenuDetailWindowController: NSObject, NSWindowDelegate {
         window.isMovableByWindowBackground = true
         window.setContentSize(page.size)
         window.contentView = content
+        if page.id == "settings" {
+            window.initialFirstResponder = content
+            window.makeFirstResponder(content)
+        }
         window.appearance = nil
         window.displayIfNeeded()
         // 层级切换时保持窗口位置，只有首次出现才居中。

@@ -32,5 +32,9 @@
 	<true/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSAccessibilityUsageDescription</key>
+	<string>仅在直连和重连失败时，操作显示器设置中的添加显示器菜单。</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>仅在前两种随航连接方式失败时，控制系统设置选择 iPad 作为随航显示器。</string>
 </dict>
 </plist>

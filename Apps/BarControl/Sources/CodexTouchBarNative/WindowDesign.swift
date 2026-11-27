@@ -261,6 +261,7 @@ final class WindowCard: NSView {
 @MainActor
 final class WindowPageView: NSView {
     override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
     override var wantsUpdateLayer: Bool { true }
 
     override func viewDidChangeEffectiveAppearance() {
