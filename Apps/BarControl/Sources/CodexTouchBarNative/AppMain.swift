@@ -3137,12 +3137,23 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         switch component {
         case .sidecar:
             let connected = SidecarConnectionMonitor.connectedDevices?.isEmpty == false
-            let label = sidecarStatus.state == "connecting" ? "连接中"
-                : connected ? "已连接" : "未连接"
+            let devices = SidecarConnectionMonitor.connectedDevices ?? []
+            let label: String
+            let title: String
+            if sidecarStatus.state == "connecting" {
+                title = "iPad"
+                label = "连接中"
+            } else if SidecarConnectionMonitor.connectedDevices == nil {
+                title = "随航"
+                label = "读取中"
+            } else {
+                title = devices.isEmpty ? "iPad" : devices.joined(separator: "、")
+                label = devices.isEmpty ? "未连接" : "● 已连接"
+            }
             return [MenuSummaryBadge(
-                title: "随航",
+                title: title,
                 value: label,
-                symbol: "ipad.and.iphone.toggle",
+                symbol: "ipad.landscape",
                 tone: connected ? .green : .secondary,
                 action: .toggleSidecar
             )]
