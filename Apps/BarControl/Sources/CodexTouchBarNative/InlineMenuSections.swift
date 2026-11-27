@@ -26,6 +26,7 @@ final class InlineMenuSections {
                                           depth: parents.count)
             header.setFrameSize(NSSize(width: max(340, menu.minimumWidth), height: header.frame.height))
             header.setBadges(badges)
+            header.onBadgeAction = { [weak self] action in self?.onBadgeAction?(action) }
             header.onPress = opensWindow
             header.showsChevron = false
             header.setExpanded(false)
@@ -63,6 +64,8 @@ final class InlineMenuSections {
                                           depth: parents.count)
             header.setFrameSize(NSSize(width: max(340, menu.minimumWidth), height: header.frame.height))
             header.setBadges(badges)
+            header.onBadgeAction = { [weak self] action in self?.onBadgeAction?(action) }
+            header.onOverflowAction = { [weak self] in self?.setExpanded(true, for: id) }
             header.showsChevron = false
             header.setExpanded(false)
             header.layoutSubtreeIfNeeded()
@@ -166,7 +169,9 @@ private final class InlineMenuHeader: NSView {
         button.action = #selector(pressed)
         button.setAccessibilityLabel(title)
         glassContent.addSubview(button)
-        glassContent.addSubview(badgeContainer)
+// 状态徽章必须压在整行展开按钮之上，否则透明按钮会吞掉徽章点击。
+// 徽章由 HitThroughContainer 只接收自身子视图的命中，其余区域仍落到展开按钮。
+        glassContent.addSubview(badgeContainer, positioned: .above, relativeTo: button)
         resizeToContent()
     }
 

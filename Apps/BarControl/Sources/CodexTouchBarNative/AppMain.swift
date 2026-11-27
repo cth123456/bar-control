@@ -3103,9 +3103,14 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
                 self.showClipboardHistory()
             case .toggleSidecar:
                 if SidecarPilotEngine.isPipelineRunning { return }
-                if SidecarConnectionMonitor.connectedDevices?.isEmpty == false {
+                AppLog.write("sidecar badge toggle begin")
+                let devices = SidecarConnectionReader.read()
+                SidecarConnectionMonitor.apply(devices)
+                if devices?.isEmpty == false {
+                    AppLog.write("sidecar badge toggle -> disconnect")
                     self.disconnectSidecarFromSettings()
                 } else {
+                    AppLog.write("sidecar badge toggle -> connect")
                     self.openSidecar()
                 }
             case .showSystemDetails:

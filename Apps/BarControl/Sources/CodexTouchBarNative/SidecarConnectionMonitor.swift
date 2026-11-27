@@ -28,9 +28,13 @@ enum SidecarConnectionMonitor {
         lastRefresh = Date()
         return names
     }
+
+    static func apply(_ devices: [String]?) {
+        connectedDevices = devices
+    }
 }
 
-private enum SidecarConnectionReader {
+enum SidecarConnectionReader {
     private static let frameworkLoaded = dlopen(
         "/System/Library/PrivateFrameworks/SidecarCore.framework/SidecarCore", RTLD_NOW
     ) != nil
