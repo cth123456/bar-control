@@ -675,6 +675,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     private var snapshot = CodexSnapshot.loading
     private var selectedUsageAccountKey: String?
     private var refreshTimer: Timer?
+    private var menuRebuildScheduled = false
     private var sidecarTimer: Timer?
     private var sidecarPollTick = 0
     /// 随航按下后的本地旋转计时器（不等状态文件回读）。
@@ -2828,6 +2829,19 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     /// 因此移动 Touch Bar 组件顺序时菜单栏分组顺序会同步跟随。
     private func rebuildMenu() {
         guard !mainMenuIsOpen else { return }
+        // 同一 run loop 内多个状态源可能同时请求重建菜单；合并成一次，
+        // 避免连续替换整个 NSMenu 的 view 层级造成展开动画卡顿。
+        if menuRebuildScheduled { return }
+        menuRebuildScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.menuRebuildScheduled = false
+            self.rebuildMenuNow()
+        }
+    }
+
+    private func rebuildMenuNow() {
+        guard !mainMenuIsOpen else { return }
         let menu = NSMenu()
         menu.delegate = self
         let sections = InlineMenuSections(menu: menu, expanded: expandedMenuSections)
@@ -2919,7 +2933,6 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             compactModuleRow = pair
         }
         menu.addItem(.separator())
-        menu.addItem(.separator())
 
         for component in menuComponents where component != .clipboard && component != .keyboardLock {
             let item = NSMenuItem(title: component.title, action: nil, keyEquivalent: "")
@@ -2961,7 +2974,6 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         statusItem.menu = menu
         updatePersistentMenuItem()
         updateBrightnessMenuItem()
-        refreshServicesMenuItem()
     }
 
     private func refreshApplicationYieldRow() {
@@ -5345,6 +5357,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         guard menu === statusItem.menu else { return }
         let started = CACurrentMediaTime()
         lastTouchBarInteractionAt = Date()
+        suppressYieldEvaluationUntil = Date().addingTimeInterval(1.5)
         mainMenuIsOpen = true
         aiDisplayMenuOpen = true
         refreshApplicationYieldRow()
@@ -5359,8 +5372,10 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         powerFlowView?.startAnimating()
         // 将采样调度到首帧之后，打开回调本身不做 IO。
         DispatchQueue.main.async { [weak self] in
-            self?.refreshSystemMetrics()
-            self?.refreshServicesMenuItem()
+            guard let self else { return }
+            guard self.mainMenuIsOpen else { return }
+            self.refreshSystemMetrics()
+            self.refreshServicesMenuItem()
         }
         AppLog.write("menu open cached callback \(String(format: "%.1f", (CACurrentMediaTime() - started) * 1_000))ms")
     }
@@ -5378,6 +5393,10 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.rebuildMenu()
+        }
+        // 菜单关闭后让背光进入空闲节奏，不要在关闭回调里再做一次 DFR 写入。
+        DispatchQueue.main.async { [weak self] in
+            self?.maintainTouchBarBrightness()
         }
     }
 
@@ -6363,6 +6382,8 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         touchBar.principalItemIdentifier = nil
         detailLayerActive = true
         detailYieldBypassUntil = Date().addingTimeInterval(10)
+        // 正在展开详情时不要让“让位→恢复”切断动画；否则表现为卡一下。
+        suppressYieldEvaluationUntil = Date().addingTimeInterval(1.5)
         touchBar.defaultItemIdentifiers = detailIdentifiers
         presentTouchBar()
     }
@@ -6402,6 +6423,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         touchBar.principalItemIdentifier = nil
         detailLayerActive = true
         detailYieldBypassUntil = Date().addingTimeInterval(10)
+        suppressYieldEvaluationUntil = Date().addingTimeInterval(1.5)
         if touchBar.defaultItemIdentifiers != systemIdentifiers {
             touchBar.defaultItemIdentifiers = systemIdentifiers
         }
@@ -6523,6 +6545,10 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     /// 名单内应用直接让位；其余应用再看文本输入焦点（输入建议会占中间）。
     private func evaluateTouchBarYield() {
         guard persistentModules, !isScreenLocked else { return }
+        if detailLayerActive { return }
+        // 菜单/详情展开动画期间暂停让位判定。前台应用切换属于异步观察事件，
+        // 若恰好落在展开动画中间，会出现 dismiss→present 的可见卡顿。
+        if Date() < suppressYieldEvaluationUntil { return }
         guard let front = frontmostForeignApp else {
             textFocusEditing = false
             applyYieldState(false)
@@ -6572,6 +6598,9 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
 
     private func applyYieldState(_ yielded: Bool) {
         if yielded {
+            // 详情层是用户明确打开的，任何异步让位都不能把当前详情页撤掉。
+            // 之前这里只清标记，却仍 dismiss 模态，回来时会从主层重新开始。
+            if detailLayerActive { return }
             guard !yieldDismissed else { return }
             detailLayerActive = false
             yieldDismissed = true
@@ -6599,6 +6628,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     private var detailLayerActive = false
     /// 点击模块进入详情是明确操作意图，这段时间内不让输入焦点抢走触控栏。
     private var detailYieldBypassUntil = Date.distantPast
+    private var suppressYieldEvaluationUntil = Date.distantPast
     private var lastMainShowRequestAt = Date.distantPast
 
     /// 前台的外来应用（不是我们自己）。
