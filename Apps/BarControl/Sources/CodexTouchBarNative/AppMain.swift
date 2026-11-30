@@ -3114,17 +3114,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             case .openClipboard:
                 self.showClipboardHistory()
             case .toggleSidecar:
-                if SidecarPilotEngine.isPipelineRunning { return }
-                AppLog.write("sidecar badge toggle begin")
-                let devices = SidecarConnectionReader.read()
-                SidecarConnectionMonitor.apply(devices)
-                if devices?.isEmpty == false {
-                    AppLog.write("sidecar badge toggle -> disconnect")
-                    self.disconnectSidecarFromSettings()
-                } else {
-                    AppLog.write("sidecar badge toggle -> connect")
-                    self.openSidecar()
-                }
+                self.openSidecar()
             case .showSystemDetails:
                 self.showSystemDetails()
             case .openSettings:
@@ -4316,7 +4306,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         y += 30
 
         let actionCard = WindowDesign.card(frame: NSRect(x: 0, y: y, width: width, height: 142))
-        let connectButton = WindowDesign.actionButton("连接随航", target: self, action: #selector(openSidecar), emphasis: true)
+        let connectButton = WindowDesign.actionButton("连接随航", target: self, action: #selector(connectSidecarFromSettings), emphasis: true)
         connectButton.frame = NSRect(x: 14, y: 12, width: (width - 36) / 2, height: 30)
         actionCard.addSubview(connectButton)
         let disconnectButton = WindowDesign.actionButton("断开随航", target: self, action: #selector(disconnectSidecarFromSettings))
@@ -7004,7 +6994,26 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         }
     }
 
+    /// Touch Bar 主胶囊与展开菜单状态徽章使用切换语义：
+    /// 已连接 → 断开，回到通用控制；未连接 → 连接随航。
+    /// 设置页里的“连接随航”按钮通过 connectSidecarFromSettings 保持单向连接。
     @objc private func openSidecar() {
+        guard !SidecarPilotEngine.isPipelineRunning else {
+            AppLog.write("sidecar toggle skipped: pipeline running")
+            return
+        }
+        let devices = SidecarConnectionReader.read()
+        SidecarConnectionMonitor.apply(devices)
+        if devices?.isEmpty == false {
+            AppLog.write("sidecar toggle -> disconnect to Universal Control")
+            disconnectSidecarFromSettings()
+        } else {
+            AppLog.write("sidecar toggle -> connect Sidecar")
+            connectSidecarFromSettings()
+        }
+    }
+
+    @objc private func connectSidecarFromSettings() {
         guard sidecarStatus.state != "connecting" else {
             AppLog.write("sidecar launch skipped: already connecting")
             return
