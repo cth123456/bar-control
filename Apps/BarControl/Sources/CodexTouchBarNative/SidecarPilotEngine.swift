@@ -143,9 +143,30 @@ enum SidecarPilotEngine {
             }
         }
 
-        static func isConnected(_ deviceName: String) -> Bool {
+        static func isRegistered(_ deviceName: String) -> Bool {
             guard let manager else { return false }
             return devices(manager, "connectedDevices").contains { matches(name(of: $0), deviceName) }
+        }
+
+        static func hasSidecarDisplay() -> Bool {
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
+            task.arguments = ["SPDisplaysDataType", "-json"]
+            let pipe = Pipe()
+            task.standardOutput = pipe
+            do {
+                try task.run()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                task.waitUntilExit()
+                guard task.terminationStatus == 0 else { return false }
+                return String(data: data, encoding: .utf8)?.contains("Sidecar Display") == true
+            } catch {
+                return false
+            }
+        }
+
+        static func isConnected(_ deviceName: String) -> Bool {
+            isRegistered(deviceName) && hasSidecarDisplay()
         }
 
         private static func findDevice(named deviceName: String, pollFor seconds: TimeInterval) -> NSObject? {
@@ -265,7 +286,11 @@ enum SidecarPilotEngine {
             finish(result, source: "Bar Control")
             return result
         }
-        if Bridge.isConnected(device) {
+        // 旧随航管家的语义：设备登记 + Sidecar Display 实际存在才算连接成功。
+        // 设备已登记但显示器没建立时必须继续重建，不能报“未重复连接”。
+        let registeredBefore = Bridge.isRegistered(device)
+        let displayBefore = Bridge.hasSidecarDisplay()
+        if registeredBefore && displayBefore {
             if repair {
                 onStage("正在重建随航连接…", "断开现有会话")
                 let cut = Bridge.setConnected(false, device: device, timeout: 8)
@@ -280,6 +305,16 @@ enum SidecarPilotEngine {
                 finish(result, source: "Bar Control")
                 return result
             }
+        } else if registeredBefore {
+                // 设备登记了但显示器没建立：走一次断开重连，而不是谎报已连接。
+                onStage("正在重建随航连接…", "设备已登记但显示器未建立")
+                let cut = Bridge.setConnected(false, device: device, timeout: 8)
+                if cut.status == 0 {
+                    _ = await waitForDisconnection(timeout: 12)
+                    await sleepCheckingCancel(1.5)
+                } else {
+                    log("stale registration rebuild disconnect failed=\(cut.output)")
+                }
         }
 
         let methods = orderedMethods()
@@ -376,7 +411,7 @@ enum SidecarPilotEngine {
         case .direct:
             return Bridge.setConnected(true, device: device, timeout: method.timeout)
         case .reconnect:
-            if Bridge.isConnected(device) {
+            if Bridge.isRegistered(device) {
                 _ = Bridge.setConnected(false, device: device, timeout: 8)
             }
             await sleepCheckingCancel(2)
@@ -404,7 +439,8 @@ enum SidecarPilotEngine {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if Bridge.isConnected(device) { return true }
-            try? await Task.sleep(for: .milliseconds(400))
+            // system_profiler 是子进程，0.75s 间隔与旧版一致，避免高频扫描。
+            try? await Task.sleep(for: .milliseconds(750))
         }
         return false
     }
@@ -413,10 +449,13 @@ enum SidecarPilotEngine {
         let device = loadTargetDevice()
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            if !Bridge.isConnected(device) { return true }
+            if !Bridge.isRegistered(device) {
+                // 设备登记已消失，但仍需等 Sidecar Display 真正移除。
+                if !Bridge.hasSidecarDisplay() { return true }
+            }
             try? await Task.sleep(for: .milliseconds(400))
         }
-        return false
+        return !Bridge.isRegistered(device) && !Bridge.hasSidecarDisplay()
     }
 
     private static func sleepCheckingCancel(_ seconds: TimeInterval) async {

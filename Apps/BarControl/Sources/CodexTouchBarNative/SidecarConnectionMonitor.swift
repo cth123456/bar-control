@@ -51,12 +51,33 @@ enum SidecarConnectionReader {
               let devices = manager.perform(connected)?.takeUnretainedValue() as? [NSObject] else {
             return nil
         }
-        return devices.map { device in
+        let names = devices.map { device in
             let name = NSSelectorFromString("name")
             guard device.responds(to: name),
                   let value = device.perform(name)?.takeUnretainedValue() as? String,
                   !value.isEmpty else { return "iPad" }
             return value
+        }
+        // SidecarCore 的 connectedDevices 只代表设备登记，显示器可能并没有真正建立。
+        // 旧随航管家用 system_profiler 的 Sidecar Display 做二次确认，这里保持一致。
+        guard !names.isEmpty, displayIsConnected else { return [] }
+        return names
+    }
+
+    static var displayIsConnected: Bool {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
+        task.arguments = ["SPDisplaysDataType", "-json"]
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        do {
+            try task.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            guard task.terminationStatus == 0 else { return false }
+            return String(data: data, encoding: .utf8)?.contains("Sidecar Display") == true
+        } catch {
+            return false
         }
     }
 }
