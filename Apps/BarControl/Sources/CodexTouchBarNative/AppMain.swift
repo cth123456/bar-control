@@ -484,6 +484,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     }()
     /// 最近一次确认的 Touch Bar 操作时间；自动亮度用它判断是否空闲。
     private var lastTouchBarInteractionAt = Date.distantPast
+    private var brightnessRefreshScheduled = false
     /// 自动亮度：使用 Mac 或触控栏时为 0 档，真正空闲后回落到 1 档。
     private let touchBarActiveDimmingStep = TouchBarPower.maximumBrightnessStep
     private let touchBarIdleDimmingStep = TouchBarPower.maximumBrightnessStep + 1
@@ -804,7 +805,13 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         self.metricsTimer = metricsTimer
         RunLoop.main.add(metricsTimer, forMode: .common)
         let brightnessTimer = Timer(timeInterval: 4, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.maintainTouchBarBrightness() }
+            Task { @MainActor in
+                guard let self else { return }
+                // Never let periodic private brightness I/O sit in front of an
+                // active Touch Bar event; the next 4s tick will reconcile it.
+                guard Date().timeIntervalSince(self.lastTouchBarInteractionAt) >= 0.5 else { return }
+                self.maintainTouchBarBrightness()
+            }
         }
         self.brightnessTimer = brightnessTimer
         RunLoop.main.add(brightnessTimer, forMode: .common)
@@ -5384,10 +5391,6 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             guard let self else { return }
             self.rebuildMenu()
         }
-        // 菜单关闭后让背光进入空闲节奏，不要在关闭回调里再做一次 DFR 写入。
-        DispatchQueue.main.async { [weak self] in
-            self?.maintainTouchBarBrightness()
-        }
     }
 
     private func menuItem(_ title: String, _ action: Selector) -> NSMenuItem {
@@ -5481,7 +5484,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             controlStripItem = previous
         }
         // 重绑后把模态重新挂到新锚点上，避免“重绑＝收起”。
-        if wasShown { presentTouchBar() }
+        if wasShown { presentTouchBar(force: true) }
     }
 
     private var lastStripDiag = Date.distantPast
@@ -6049,7 +6052,9 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     private func schedulePostPresentLayout() {
         var attempts = 0
         var lastWidth: CGFloat = -1
+        var stableWidthPolls = 0
         var didDeepRecover = false
+        let startedAt = CACurrentMediaTime()
         func tick() {
             // 这个兜底只针对主层；详情/系统/剪贴板层的窗口不是主容器，
             // 用主容器宽度判断会误判 0 宽并触发深度重建，把详情踢回主层。
@@ -6061,7 +6066,29 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
                 consecutiveFailedHeals = 0
                 if abs(width - lastWidth) > 0.5 {
                     lastWidth = width
+                    stableWidthPolls = 0
                     updateMainModuleWidths()
+                    if attempts > 1 {
+                        AppLog.write(String(
+                            format: "post-present layout acquired width=%.0f after=%.1fms polls=%d",
+                            width,
+                            (CACurrentMediaTime() - startedAt) * 1_000,
+                            attempts
+                        ))
+                    }
+                } else {
+                    stableWidthPolls += 1
+                    // 之前每次呈现无论窗口是否已稳定都会在主线程轮询 150 次（3 秒），
+                    // 空转抢动画帧。宽度稳定 4 次且至少观察 180ms 后就结束本轮。
+                    if elapsed >= 0.18, stableWidthPolls >= 4 {
+                        AppLog.write(String(
+                            format: "post-present layout settled width=%.0f after=%.1fms polls=%d",
+                            width,
+                            (CACurrentMediaTime() - startedAt) * 1_000,
+                            attempts
+                        ))
+                        return
+                    }
                 }
             } else if elapsed > 0.3, !didDeepRecover, mainBarShown,
                       !systemOwnsTouchBar {
@@ -6277,6 +6304,13 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
 
     private func maintainTouchBarBrightness(macIdleOverride: TimeInterval? = nil) {
         guard keepTouchBarMaximumBrightness, !isScreenLocked else { return }
+        let started = CACurrentMediaTime()
+        defer {
+            let elapsed = (CACurrentMediaTime() - started) * 1_000
+            if elapsed >= 40 {
+                AppLog.write(String(format: "brightness maintenance slow %.1fms", elapsed))
+            }
+        }
         let now = Date()
         let idle = TouchBarBrightnessPolicy.isIdle(
             touchBarIdle: now.timeIntervalSince(lastTouchBarInteractionAt),
@@ -6321,7 +6355,16 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     private func noteTouchBarInteraction() {
         guard Date().timeIntervalSince(lastTouchBarInteractionAt) >= 0.2 else { return }
         lastTouchBarInteractionAt = Date()
-        maintainTouchBarBrightness()
+        // DFR/CoreBrightness/IORegistry may synchronously wait on hardware.
+        // Update interaction time now, but do the brightness work after this
+        // event finishes so the Touch Bar layer transition can start first.
+        guard !brightnessRefreshScheduled else { return }
+        brightnessRefreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.brightnessRefreshScheduled = false
+            self.maintainTouchBarBrightness()
+        }
     }
 
     /// 主层胶囊统一经过这里转发原 action，以便每次点按都先提亮 Touch Bar。
@@ -6514,6 +6557,15 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
 
     /// 实际呈现主层。
     private func presentMainBar(userInitiated: Bool = false) {
+        if mainBarShown,
+           touchBar.defaultItemIdentifiers == mainIdentifiers,
+           let activeWindow = activeTouchBarWindow,
+           activeWindow.isVisible,
+           activeWindow.frame.width >= 200 {
+            noteTouchBarInteraction()
+            AppLog.write("main layer already attached; skip duplicate present")
+            return
+        }
         // 连点防抖：0.35s 内的重复调用直接忽略，避免 dismiss→present 造成“闪一下又收起”。
         let now = Date()
         if now.timeIntervalSince(lastMainShowRequestAt) < 0.35 { return }
@@ -6611,6 +6663,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         presentMainBar()
     }
 
+    private var lastPresentedItemIdentifiers: [NSTouchBarItem.Identifier] = []
     private var lastPresentedAt = Date.distantPast
     /// 连续多少次自愈没能把模态宽度恢复（系统浮层占用时会一直失败）。
     private var consecutiveFailedHeals = 0
@@ -6922,7 +6975,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         degenerateWindowChecks = 0
     }
 
-    private func presentTouchBar(userInitiated: Bool = false) {
+    private func presentTouchBar(userInitiated: Bool = false, force: Bool = false) {
         // 系统模态左侧叉号会直接撤下 DFR 模态，不走 App 的“收起”按钮。
         // 手动暂停窗口内只允许用户明确点入口重新展开，自动自愈/锚点重绑必须被挡住。
         if userHiddenMainBar, !userInitiated {
@@ -6943,14 +6996,38 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         // 会让系统播放一次“收起又弹出”，看起来就是闪一下。
         let modalAttached = [sidecarButton, aiCodingButton, systemMonitorButton]
             .compactMap { $0?.window }.isEmpty == false
-        if modalAttached, Date().timeIntervalSince(lastPresentedAt) < 2.0 {
+        let identifiers = touchBar.defaultItemIdentifiers
+        let sameLayer = identifiers == lastPresentedItemIdentifiers
+        if !force, sameLayer,
+           modalAttached || (!userInitiated && Date().timeIntervalSince(lastPresentedAt) < 0.35) {
+            // A duplicate present of the visible or still-attaching same layer
+            // restarts the DFR transition and can leave the animation paused.
+            AppLog.write("dfr present skipped: duplicate same-layer request attached=\(modalAttached)")
+            return
+        }
+        let transitionStartedAt = CACurrentMediaTime()
+        var didDismissBeforePresent = false
+        if modalAttached, force {
+            didDismissBeforePresent = true
             ControlStrip.dismiss(touchBar)
         }
-        lastPresentedAt = Date()
         // 关闭钮固定显示：进入自定义面板/菜单栏会让 App 成为前台应用，若此时关闭钮
         // 由系统按前台状态显隐，模态起始偏移会在 0 与 64 之间跳变，整排图标跟着移动。
         // 固定为 true 后偏移稳定；布局侧仍有原点补偿，双保险。
-        AppLog.write("present modal=\(ControlStrip.present(touchBar, from: controlStripIdentifier)) ids=\(touchBar.defaultItemIdentifiers.map(\.rawValue))")
+        let presented = ControlStrip.present(touchBar, from: controlStripIdentifier)
+        let transitionMilliseconds = (CACurrentMediaTime() - transitionStartedAt) * 1_000
+        AppLog.write(String(
+            format: "dfr transition present=%@ dismissedFirst=%@ attached=%@ elapsed=%.1fms ids=%@",
+            presented ? "yes" : "no",
+            didDismissBeforePresent ? "yes" : "no",
+            modalAttached ? "yes" : "no",
+            transitionMilliseconds,
+            identifiers.map(\.rawValue).joined(separator: ",")
+        ))
+        if presented {
+            lastPresentedItemIdentifiers = identifiers
+            lastPresentedAt = Date()
+        }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let visible = self.touchBarPower.ensureVisible()
