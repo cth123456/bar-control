@@ -6355,12 +6355,15 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     private func noteTouchBarInteraction() {
         guard Date().timeIntervalSince(lastTouchBarInteractionAt) >= 0.2 else { return }
         lastTouchBarInteractionAt = Date()
-        // DFR/CoreBrightness/IORegistry may synchronously wait on hardware.
-        // Update interaction time now, but do the brightness work after this
-        // event finishes so the Touch Bar layer transition can start first.
+        // Let the first Touch Bar animation frame render before private
+        // DFR/CoreBrightness/IORegistry calls can synchronously wait on hardware.
+        scheduleTouchBarBrightnessRefresh(after: 0.15)
+    }
+
+    private func scheduleTouchBarBrightnessRefresh(after delay: TimeInterval) {
         guard !brightnessRefreshScheduled else { return }
         brightnessRefreshScheduled = true
-        DispatchQueue.main.async { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             self.brightnessRefreshScheduled = false
             self.maintainTouchBarBrightness()
@@ -7066,9 +7069,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             AppLog.write("coords \(parts.joined(separator: " ")) win=\(String(describing: self.sidecarButton?.window?.frame))")
         }
         guard keepTouchBarMaximumBrightness else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-            self?.maintainTouchBarBrightness()
-        }
+        scheduleTouchBarBrightnessRefresh(after: 0.2)
     }
 
     /// Touch Bar 主胶囊与展开菜单状态徽章使用切换语义：
