@@ -7107,6 +7107,22 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         }
     }
 
+    func handleSidecarShortcutAction(_ action: String) {
+        AppLog.write("sidecar URL action=\(action)")
+        switch action.lowercased() {
+        case "connect":
+            connectSidecarFromSettings()
+        case "disconnect":
+            disconnectSidecarFromSettings()
+        case "toggle":
+            openSidecar()
+        case "repair":
+            sidecarEnvironmentFix()
+        default:
+            AppLog.write("sidecar URL action rejected=\(action)")
+        }
+    }
+
     private func persistSidecarTargetField() {
         guard let device = sidecarTargetField?.stringValue
             .trimmingCharacters(in: .whitespacesAndNewlines), !device.isEmpty else { return }
@@ -7980,6 +7996,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var controller: TouchBarController?
+    private var pendingSidecarShortcutActions: [String] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let controller = TouchBarController()
@@ -7997,6 +8014,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         controller.start()
+        pendingSidecarShortcutActions.forEach { controller.handleSidecarShortcutAction($0) }
+        pendingSidecarShortcutActions.removeAll()
         PowerNotification.requestAuthorization()
         registerLoginItem()
         controller.scheduleAutomaticUpdateCheck()
@@ -8106,6 +8125,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             controller.runStylePreviews()
         } else if CommandLine.arguments.contains("--render-main") {
             controller.runMainRender()
+        }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            guard url.scheme?.lowercased() == "barcontrol",
+                  url.host?.lowercased() == "sidecar" else { continue }
+            let action = url.pathComponents.dropFirst().first ?? "toggle"
+            guard ["connect", "disconnect", "toggle", "repair"].contains(action.lowercased()) else {
+                AppLog.write("sidecar URL rejected path=\(url.path)")
+                continue
+            }
+            if let controller {
+                controller.handleSidecarShortcutAction(action)
+            } else {
+                pendingSidecarShortcutActions.append(action)
+            }
         }
     }
 
