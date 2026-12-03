@@ -66,9 +66,11 @@ else
     /usr/bin/codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 fi
 
-# The power helper must run as root from a shell, where the hardened runtime
-# without matching entitlements gets it SIGKILLed. Re-sign just that binary
-# without the runtime flag; the app bundle's own signature stays untouched.
-/usr/bin/codesign --force --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/MacOS/barcontrol-power-helper"
+# The power helper is invoked by sudo. Keep the hardened runtime for public
+# notarization, allowing only the library-validation exception needed by its
+# Swift runtime dependencies.
+/usr/bin/codesign --force --options runtime --timestamp \
+    --entitlements "$PROJECT_DIR/PowerHelper.entitlements" \
+    --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/MacOS/barcontrol-power-helper"
 
 echo "$APP_BUNDLE"
