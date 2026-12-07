@@ -9,9 +9,8 @@ SIGN_IDENTITY=${SIGN_IDENTITY:--}
 CLOUDKIT_PROFILE=${CLOUDKIT_PROFILE:-}
 PRIVATE_BUILD_ENV="$PROJECT_DIR/.signing/build.env"
 if [[ "$DISTRIBUTION_BUILD" == "1" ]]; then
-    # A Mac Team Provisioning Profile is device-bound and must never leak into
-    # a public GitHub build. CloudKit is optional; CloudKitRelay already falls
-    # back to local-only mode when these entitlements are absent.
+    # Public builds must not inherit a device-bound Mac Development profile
+    # or the optional CloudKit Development entitlement from this machine.
     CLOUDKIT_PROFILE=""
     BARCONTROL_CLOUDKIT_CONTAINER=""
     ENTITLEMENTS_PATH=""

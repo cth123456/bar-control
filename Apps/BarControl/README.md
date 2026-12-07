@@ -162,7 +162,7 @@ iPhone 客户端源码位于相邻目录 `../BarControlRemote`。Mac 与 iPhone 
 1. 修改 `Info.plist` 的 `CFBundleShortVersionString` / `CFBundleVersion`；
 2. 更新 `docs/updates.json` 的 `latest` 与 `releases`（写清更新说明）；
 3. 写 `docs/release-notes/<version>.md`；
-4. 先 `DRY_RUN=1 scripts/publish-release.sh` 预览，再执行 `scripts/publish-release.sh`：它会构建、打成 `BarControl-<version>.zip`、把 `asset_url` / `sha256` / `asset_size` 写回清单，然后打 tag、推送并创建带安装包的 Release。
+4. 先 `DRY_RUN=1 scripts/publish-release.sh` 预览，再执行 `scripts/publish-release.sh`：公共发布会使用独立的 distribution build，不带开发 provisioning profile/CloudKit development entitlement；要求 Developer ID Application 证书和 Keychain 中的公证 profile，通过后生成已公证的 ZIP 与 DMG，再更新清单、打 tag 并创建 Release。个人开发安装仍使用 `install.command` 的设备绑定 CloudKit 描述文件。详见[macOS 分发签名说明](docs/macos-distribution.md)。
 
 ## Codex++ 与供应商用量
 

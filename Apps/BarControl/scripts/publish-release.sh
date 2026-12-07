@@ -46,17 +46,29 @@ ZIP="$PROJECT_DIR/dist/BarControl-$VERSION.zip"
 DMG="$PROJECT_DIR/dist/BarControl-$VERSION.dmg"
 ASSET_URL="https://github.com/cth123456/bar-control/releases/download/$TAG/BarControl-$VERSION.zip"
 NOTARY_PROFILE=${BARCONTROL_NOTARY_PROFILE:-}
+NOTARY_KEY=${BARCONTROL_NOTARY_KEY:-}
+NOTARY_KEY_ID=${BARCONTROL_NOTARY_KEY_ID:-}
+NOTARY_ISSUER=${BARCONTROL_NOTARY_ISSUER:-}
+
+if [[ "$DRY_RUN" == "1" ]]; then
+    NOTARY_ARGS=()
+elif [[ -n "$NOTARY_PROFILE" ]]; then
+    NOTARY_ARGS=(--keychain-profile "$NOTARY_PROFILE")
+else
+    [[ -n "$NOTARY_KEY" && -f "$NOTARY_KEY" ]] || fail "缺少 BARCONTROL_NOTARY_PROFILE 或有效的 BARCONTROL_NOTARY_KEY"
+    [[ -n "$NOTARY_KEY_ID" && -n "$NOTARY_ISSUER" ]] || fail "API Key 公证需要 BARCONTROL_NOTARY_KEY_ID 与 BARCONTROL_NOTARY_ISSUER"
+    # App Store Connect API-key authentication does not use --team-id;
+    # combining it with API-key flags makes notarytool treat credentials as mixed modes.
+    NOTARY_ARGS=(--key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER")
+fi
 
 if [[ "$DRY_RUN" == "1" ]]; then
     print "[dry-run] BARCONTROL_DISTRIBUTION_BUILD=1 $PROJECT_DIR/build.command"
     print "[dry-run] ditto -c -k --sequesterRsrc --keepParent '$APP_BUNDLE' $ZIP"
-    print "[dry-run] notarytool submit $ZIP --keychain-profile <BARCONTROL_NOTARY_PROFILE> --wait"
-    print "[dry-run] stapler staple '$APP_BUNDLE'"
-    print "[dry-run] hdiutil create $DMG (app + Applications shortcut); notarize and staple DMG"
+    print "[dry-run] notarytool submit $ZIP <configured-notary-auth> --wait"
+    print "[dry-run] staple app; rebuild zip; create drag-to-Applications $DMG; notarize and staple DMG"
     print "[dry-run] 写入 asset_url / sha256 / asset_size 到 docs/updates.json"
 else
-    [[ -n "$NOTARY_PROFILE" ]] \
-        || fail "缺少 BARCONTROL_NOTARY_PROFILE；GitHub 公共发布需要 Developer ID 签名并完成 Apple 公证"
     BARCONTROL_DISTRIBUTION_BUILD=1 "$PROJECT_DIR/build.command" >/dev/null
     [[ ! -e "$APP_BUNDLE/Contents/embedded.provisionprofile" ]] \
         || fail "公共 App 不得包含设备绑定的 embedded.provisionprofile"
@@ -66,9 +78,8 @@ else
     /usr/bin/codesign --verify --deep --strict "$APP_BUNDLE" \
         || fail "Bar Control 公共包签名验证失败"
 
-    # Notarize the signed app before producing either public download asset.
     /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP"
-    /usr/bin/xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+    /usr/bin/xcrun notarytool submit "$ZIP" "${NOTARY_ARGS[@]}" --wait
     /usr/bin/xcrun stapler staple "$APP_BUNDLE"
     /usr/bin/xcrun stapler validate "$APP_BUNDLE"
     /usr/bin/spctl --assess --type execute --verbose=4 "$APP_BUNDLE"
@@ -83,10 +94,9 @@ else
         -volname "Bar Control $VERSION" \
         -srcfolder "$DMG_STAGING" \
         -ov -format UDZO "$DMG"
-    /usr/bin/xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+    /usr/bin/xcrun notarytool submit "$DMG" "${NOTARY_ARGS[@]}" --wait
     /usr/bin/xcrun stapler staple "$DMG"
     /usr/bin/xcrun stapler validate "$DMG"
-
     SHA256=$(/usr/bin/shasum -a 256 "$ZIP" | /usr/bin/awk '{print $1}')
     VERSION="$VERSION" ASSET_URL="$ASSET_URL" SHA256="$SHA256" ZIP="$ZIP" python3 - <<'PY'
 import json, os, sys
