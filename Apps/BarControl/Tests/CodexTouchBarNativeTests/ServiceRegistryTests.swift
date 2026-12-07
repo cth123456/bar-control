@@ -27,6 +27,12 @@ final class ServiceRegistryTests: XCTestCase {
         XCTAssertNil(template.service)
     }
 
+    func testInvalidUserServiceRowDoesNotHideOtherValidRows() throws {
+        let data = Data(#"[{"name":"First","role":"valid","kind":"launchAgent","label":"com.example.first"},{"name":"Broken","role":"missing kind"},{"name":"Third","role":"valid","kind":"http","port":1234,"path":"/health"}]"#.utf8)
+        let decoded = MainActor.assumeIsolated { ServiceMonitor.decodeUserServices(data) }
+        XCTAssertEqual(decoded.map(\.name), ["First", "Third"])
+    }
+
     func testRegistryEntriesAreHiddenWhenNothingIsInstalled() {
         let home = URL(fileURLWithPath: "/Users/fresh")
         let services = MainActor.assumeIsolated { ServiceMonitor.registry() }
@@ -61,5 +67,13 @@ final class ServiceRegistryTests: XCTestCase {
                 break
             }
         }
+    }
+
+    func testServiceGroupsKeepOriginalIndicesWhenKindsAreInterleaved() {
+        let groups = MainActor.assumeIsolated {
+            ServiceMonitor.groupedIndices(isScheduled: [false, true, false, true, false])
+        }
+        XCTAssertEqual(groups.resident, [0, 2, 4])
+        XCTAssertEqual(groups.scheduled, [1, 3])
     }
 }

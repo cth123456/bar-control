@@ -55,6 +55,10 @@ int bcpt_read_gpu_temperature(double *celsius);
 int bcpt_charge_limit_supported(void);
 int bcpt_charge_limit_read(int *limit_out);
 int bcpt_charge_limit_set(int percent);
+int bcpt_charge_limit_disable(void);
+/// Root-only fallback for custom limits below macOS's native 80% floor.
+/// Writes PowerUIAgent's MCL preference, requests a reload and verifies readback.
+int bcpt_charge_limit_set_custom(int percent);
 
 /// Adapter cut over the AppleSMC CHIE key (0x08 = charger disconnected,
 /// 0x00 = reconnected). `bcpt_adapter_control_read` works for any user and

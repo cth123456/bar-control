@@ -35,13 +35,19 @@ enum ControlStrip {
     }
 
     static func remove(_ item: NSTouchBarItem) {
-        symbol("DFRElementSetControlStripPresenceForIdentifier", as: PresenceFunction.self)?(
-            item.identifier.rawValue as NSString,
-            false
-        )
+        setPresence(for: item.identifier, visible: false)
         let selector = NSSelectorFromString("removeSystemTrayItem:")
         guard (NSTouchBarItem.self as AnyObject).responds(to: selector) else { return }
         _ = (NSTouchBarItem.self as AnyObject).perform(selector, with: item)
+    }
+
+    /// Reassert visibility without unregistering the item or changing its identifier.
+    /// Use this after dismissing our modal so the Bar Control entry remains in Control Strip.
+    static func setPresence(for identifier: NSTouchBarItem.Identifier, visible: Bool) {
+        symbol("DFRElementSetControlStripPresenceForIdentifier", as: PresenceFunction.self)?(
+            identifier.rawValue as NSString,
+            visible
+        )
     }
 
     /// 控制关闭钮是否在前台应用时显示在模态栏左侧。

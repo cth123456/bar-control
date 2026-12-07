@@ -11,10 +11,14 @@ final class UniversalControlWatchdog: @unchecked Sendable {
 
     /// 通用控制/随航活动期间，触控栏由系统合成（iPad 输入圈等）。
     /// 这段时间 BarControl 不应截图探测、不自愈、不抢呈现。
-    static func isSystemOwnsTouchBar(sidecarState: String) -> Bool {
+    static func isSystemOwnsTouchBar(
+        sidecarState: String,
+        message: String = "",
+        sidecarConnected: Bool = false
+    ) -> Bool {
         sidecarState == "connecting"
-            || sidecarState == "success"
-            || sidecarState == "failure"
+            || sidecarConnected
+            || (sidecarState == "success" && message.contains("随航连接成功"))
     }
 
     private let queue = DispatchQueue(label: "local.codex.barcontrol.universal-control-watchdog")

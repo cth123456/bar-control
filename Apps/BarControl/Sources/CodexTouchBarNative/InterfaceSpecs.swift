@@ -213,11 +213,26 @@ enum PowerDiagnosis {
         return battery < -0.5 && input + 0.5 < load
     }
 
+    /// 涓流/策略性放电期间，电池补电是预期行为，不是适配器能力不足。
+    static func isIntentionalTrickle(_ metrics: SystemMetrics, policy: PowerFlowPolicy) -> Bool {
+        guard metrics.batteryWatts ?? 0 < -0.1 else { return false }
+        switch policy {
+        case .charging:
+            return false
+        case .balanced, .discharging:
+            return true
+        }
+    }
+
     static func recommendedChargerWatts(forLoad load: Double) -> Int {
         max(45, Int((((load + 15) / 5).rounded(.up)) * 5))
     }
 
-    static func verdict(specs: InterfaceSpecs, metrics: SystemMetrics) -> PowerVerdict {
+    static func verdict(
+        specs: InterfaceSpecs,
+        metrics: SystemMetrics,
+        policy: PowerFlowPolicy? = nil
+    ) -> PowerVerdict {
         let load = metrics.systemWatts ?? metrics.sourceWatts
         let input = metrics.inputWatts
         let batterySupply = metrics.batterySupplyWatts
@@ -227,6 +242,14 @@ enum PowerDiagnosis {
                 severity: .info,
                 title: "未连接充电器",
                 detail: "当前由电池供电，接入充电器后可查看充电器与线缆规格。"
+            )
+        }
+
+        if let policy, isIntentionalTrickle(metrics, policy: policy) {
+            return PowerVerdict(
+                severity: .ok,
+                title: "涓流 / 策略性放电",
+                detail: "当前策略允许电池参与供电，实时输入低于整机负载属于预期状态，未判定为充电器瓶颈。"
             )
         }
 

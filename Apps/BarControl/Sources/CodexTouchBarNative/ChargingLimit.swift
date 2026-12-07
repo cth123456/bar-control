@@ -13,15 +13,92 @@ enum PowerFlowPolicyStore {
         set { UserDefaults.standard.set(min(100, max(80, newValue)), forKey: maximumChargeKey) }
     }
     static let defaultsKey = "powerFlowPolicy.v2"
+    static let chargeControlModeKey = "chargeControlMode.v1"
+    static let savedSystemChargeLimitKey = "savedSystemChargeLimitBeforeCustom.v1"
+    static let savedSystemChargeLimitEnabledKey = "savedSystemChargeLimitEnabledBeforeCustom.v1"
+    static let balancedSailingKey = "balancedChargeSailing.v1"
+    static let manualDischargeTargetKey = "powerFlowManualDischargeTarget.v1"
     static let balancedLowerKey = "balancedChargeLower.v1"
     static let balancedUpperKey = "balancedChargeUpper.v1"
-    static let balancedPercentRange = 80...90
+    /// Custom sailing bands may use the full supported low-to-high user range.
+    /// Native macOS charge control remains 80...100; values below 80 require
+    /// the privileged custom-control path and must never be silently clamped.
+    static let balancedPercentRange = 50...100
     static let autoReturnThresholdKey = "deviceAutoReturnPercent.v1"
     static let macLowPercentKey = "lowBatteryMacPercent.v1"
     static let deviceLowPercentKey = "lowBatteryDevicePercent.v1"
     static let autoReturnEnabledKey = "deviceAutoReturnEnabled.v1"
     static let manualOverrideKey = "powerFlowManualOverride.v1"
     static let manualBaseDevicePercentKey = "powerFlowManualBaseDevicePercent.v1"
+
+    enum ChargeControlMode: Int {
+        case followSystem = 0
+        case custom = 1
+    }
+
+    /// Existing installations default to following the native macOS limit.
+    static var chargeControlMode: ChargeControlMode {
+        get {
+            guard UserDefaults.standard.object(forKey: chargeControlModeKey) != nil else {
+                return .followSystem
+            }
+            return ChargeControlMode(rawValue: UserDefaults.standard.integer(forKey: chargeControlModeKey)) ?? .followSystem
+        }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: chargeControlModeKey) }
+    }
+
+    static var savedSystemChargeLimit: Int? {
+        get {
+            guard UserDefaults.standard.object(forKey: savedSystemChargeLimitKey) != nil else { return nil }
+            return min(100, max(80, UserDefaults.standard.integer(forKey: savedSystemChargeLimitKey)))
+        }
+        set {
+            if let newValue {
+                UserDefaults.standard.set(min(100, max(80, newValue)), forKey: savedSystemChargeLimitKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: savedSystemChargeLimitKey)
+            }
+        }
+    }
+
+    static var savedSystemChargeLimitEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: savedSystemChargeLimitEnabledKey) }
+        set { UserDefaults.standard.set(newValue, forKey: savedSystemChargeLimitEnabledKey) }
+    }
+
+    static var activeChargeLimit: Int {
+        chargeControlMode == .custom ? balancedUpperPercent : maximumChargePercent
+    }
+
+    static var balancedSailingActive: Bool {
+        get { UserDefaults.standard.bool(forKey: balancedSailingKey) }
+        set { UserDefaults.standard.set(newValue, forKey: balancedSailingKey) }
+    }
+
+    static var manualDischargeTarget: Int? {
+        get {
+            guard UserDefaults.standard.object(forKey: manualDischargeTargetKey) != nil else { return nil }
+            return min(100, max(0, UserDefaults.standard.integer(forKey: manualDischargeTargetKey)))
+        }
+        set {
+            if let newValue {
+                UserDefaults.standard.set(min(100, max(0, newValue)), forKey: manualDischargeTargetKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: manualDischargeTargetKey)
+            }
+        }
+    }
+
+    static func nextBalancedSailingState(
+        batteryPercent: Int,
+        lower: Int,
+        upper: Int,
+        wasSailing: Bool
+    ) -> Bool {
+        if batteryPercent >= upper { return true }
+        if batteryPercent <= lower { return false }
+        return wasSailing
+    }
 
     /// 优先充电 / 优先放电时，接入设备充到该百分比后自动回到负载均衡。
     /// 低电量阈值：本机与有线设备各自默认 30%。
@@ -135,23 +212,19 @@ enum PowerFlowPolicyStore {
 }
 
 enum ChargingLimitConstants {
-    /// Lowest limit the system accepts. Below 80% the firmware keeps
-    /// charging regardless of any app request.
+    /// Native macOS MCL floor. Custom mode has a separate privileged path below it.
     static let minimumHoldPercent = 80
     static let fullChargePercent = 100
 
-    static func effectiveLimit(policyLimit: Int, maximum: Int) -> Int {
-        min(policyLimit, min(100, max(80, maximum)))
+    static func effectiveLimit(policyLimit: Int, maximum: Int, minimum: Int = 80) -> Int {
+        min(policyLimit, min(100, max(minimum, maximum)))
     }
 }
 
 /// The concrete charge-control action taken on the Mac.
 ///
-/// macOS 27 firmware removed the writable "suspend charging" SMC keys on
-/// Apple Silicon, so the only remaining lever is the system Manual Charge
-/// Limit whose lowest accepted value is 80%. "Stop charging" therefore means
-/// "hold at 80%"; below 80% the system keeps charging no matter which app
-/// asks it not to.
+/// Native macOS MCL controls 80–100%. Custom limits below 80% use the
+/// privileged PowerUIAgent/CHIE path and are applied separately.
 enum ChargingLimitDecision: Equatable, Sendable {
     case allowFullCharge
     case hold(percent: Int)
@@ -202,35 +275,36 @@ extension PowerFlowPolicy {
     /// system lever. When the Mac cannot read an external battery the
     /// balanced policy simply keeps the healthy 80% hold.
     /// 三种模式共用系统 Manual Charge Limit：
-    /// - 优先充电：放开上限，正常充满；
-    /// - 负载均衡（航海模式）：把电量维持在 80–90%（可配置）；
+    /// - 优先充电：优先保障本机，但仍遵守用户设定的最高充电量；
+    /// - 负载均衡（航海模式）：在可配置上下限之间循环；
     /// - 优先放电：保持适配器供电，把上限压到当前电量，停止给电池充电。
     func chargingLimitDecision(
         macBatteryPercent: Int?,
         externalBatteryPercent: Int?,
         balancedLower: Int = PowerFlowPolicyStore.balancedLowerPercent,
-        balancedUpper: Int = PowerFlowPolicyStore.balancedUpperPercent
+        balancedUpper: Int = PowerFlowPolicyStore.balancedUpperPercent,
+        sailingActive: Bool? = nil,
+        minimumHoldPercent: Int = ChargingLimitConstants.minimumHoldPercent
     ) -> ChargingLimitDecision {
-        let lower = min(ChargingLimitConstants.fullChargePercent,
-                        max(ChargingLimitConstants.minimumHoldPercent, balancedLower))
+        let lower = min(ChargingLimitConstants.fullChargePercent - 1,
+                        max(PowerFlowPolicyStore.balancedPercentRange.lowerBound, balancedLower))
         let upper = min(ChargingLimitConstants.fullChargePercent,
                         max(lower + 1, balancedUpper))
         switch self {
         case .charging:
-            return .allowFullCharge
+            return .hold(percent: upper)
         case .balanced:
-            // 航海模式：区间内来回循环，而不是钉死在某个数值。
-            // 低于下限 → 放开到上限把电充回去；到达/高于上限 → 停在上限不再充；
-            // 区间中间 → 保持下限，等自然掉到下限以下再补。
+            // Hysteresis: once the upper edge is reached, lower the active MCL
+            // to the lower edge until the battery falls there; then charge to upper.
             guard let percent = macBatteryPercent else { return .hold(percent: upper) }
             if percent < 20 { return .allowFullCharge }
-            if percent >= upper { return .hold(percent: upper) }
+            if percent >= upper { return .hold(percent: lower) }
             if percent <= lower { return .hold(percent: upper) }
-            return .hold(percent: lower)
+            return .hold(percent: (sailingActive ?? false) ? lower : upper)
         case .discharging:
-            // 停止充电但保持适配器连接：上限压到当前电量；低于固件下限时保持 80%。
-            let current = macBatteryPercent ?? ChargingLimitConstants.minimumHoldPercent
-            return .hold(percent: max(ChargingLimitConstants.minimumHoldPercent,
+            // System mode bottoms out at 80; custom mode may use the privileged 50% floor.
+            let current = macBatteryPercent ?? minimumHoldPercent
+            return .hold(percent: max(minimumHoldPercent,
                                       min(ChargingLimitConstants.fullChargePercent, current)))
         }
     }
@@ -258,6 +332,10 @@ final class ChargingLimitController {
     /// target value) owns the limit, so auto rules may change it.
     private(set) var isActive = false
     private(set) var lastError: String?
+    private var customApplyTask: Task<Void, Never>?
+    private var pendingCustomTarget: (target: Int, battery: Int?, reason: String, forceCut: Bool)?
+    private var systemOverrideRestore: (enabled: Bool, limit: Int)?
+    private var systemOverrideTarget: Int?
 
     private init() {
         refreshSnapshot()
@@ -278,6 +356,19 @@ final class ChargingLimitController {
             isEnabled: readState == 1,
             limitPercent: readState == 1 ? Int(limit) : nil
         )
+        if PowerFlowPolicyStore.chargeControlMode == .followSystem, supported {
+            if readState == 0, PowerFlowPolicyStore.current != .discharging {
+                // A disabled native MCL is a real system choice, not an 80/100
+                // value for Bar Control to re-enable behind the user's back.
+                isActive = false
+                lastAppliedLimit = nil
+            }
+            let systemValue = readState == 1 ? Int(limit) : 100
+            let isOurTemporaryOverride = isActive && lastAppliedLimit == systemValue
+            if !isOurTemporaryOverride {
+                PowerFlowPolicyStore.maximumChargePercent = systemValue
+            }
+        }
     }
 
     /// Computes and applies the needed change. Pass `userInitiated: true`
@@ -291,23 +382,206 @@ final class ChargingLimitController {
         if userInitiated {
             isActive = true
         }
+        refreshSnapshot()
+        if PowerFlowPolicyStore.chargeControlMode == .followSystem {
+            // In system mode, the native setting is the source of truth. Only
+            // override it temporarily for explicit priority-discharge, then
+            // restore the system value when the policy returns to charge/balance.
+            if policy == .discharging {
+                if systemOverrideRestore == nil {
+                    systemOverrideRestore = (snapshot.isEnabled, snapshot.limitPercent ?? 100)
+                }
+                if systemOverrideTarget == nil {
+                    systemOverrideTarget = metrics.batteryPercent
+                }
+                let decision = policy.chargingLimitDecision(
+                    macBatteryPercent: systemOverrideTarget ?? metrics.batteryPercent,
+                    externalBatteryPercent: metrics.externalBatteryPercent,
+                    balancedLower: 80,
+                    balancedUpper: PowerFlowPolicyStore.maximumChargePercent
+                )
+                apply(decision, reason: userInitiated ? "policy" : "auto", batteryPercent: metrics.batteryPercent)
+            } else if systemOverrideRestore != nil {
+                let prior = systemOverrideRestore!
+                let restored = prior.enabled
+                    ? bcpt_charge_limit_set(Int32(prior.limit)) == 1
+                    : bcpt_charge_limit_disable() == 1
+                if restored {
+                    systemOverrideRestore = nil
+                    systemOverrideTarget = nil
+                    lastAppliedLimit = nil
+                    isActive = false
+                    lastError = nil
+                    refreshSnapshot()
+                    AppLog.write("system charge policy restored enabled=\(prior.enabled) limit=\(prior.limit)")
+                } else {
+                    lastError = "恢复系统原有充电设置失败"
+                }
+            } else if isActive, lastAppliedLimit != nil {
+                apply(.hold(percent: PowerFlowPolicyStore.maximumChargePercent), reason: "restore-system-limit",
+                      batteryPercent: metrics.batteryPercent)
+            }
+            return
+        }
+        if PowerFlowPolicyStore.chargeControlMode == .custom { isActive = true }
         guard isActive else { return }
+        if policy == .discharging {
+            if PowerFlowPolicyStore.manualDischargeTarget == nil {
+                PowerFlowPolicyStore.manualDischargeTarget = metrics.batteryPercent
+            }
+        } else {
+            PowerFlowPolicyStore.manualDischargeTarget = nil
+        }
+        if policy == .balanced, let percent = metrics.batteryPercent {
+            PowerFlowPolicyStore.balancedSailingActive = PowerFlowPolicyStore.nextBalancedSailingState(
+                batteryPercent: percent,
+                lower: PowerFlowPolicyStore.balancedLowerPercent,
+                upper: PowerFlowPolicyStore.balancedUpperPercent,
+                wasSailing: PowerFlowPolicyStore.balancedSailingActive
+            )
+        }
         let decision = policy.chargingLimitDecision(
-            macBatteryPercent: metrics.batteryPercent,
-            externalBatteryPercent: metrics.externalBatteryPercent
+            macBatteryPercent: policy == .discharging
+                ? (PowerFlowPolicyStore.manualDischargeTarget ?? metrics.batteryPercent)
+                : metrics.batteryPercent,
+            externalBatteryPercent: metrics.externalBatteryPercent,
+            sailingActive: PowerFlowPolicyStore.balancedSailingActive,
+            minimumHoldPercent: PowerFlowPolicyStore.balancedPercentRange.lowerBound
         )
-        apply(decision, reason: userInitiated ? "policy" : "auto")
+        apply(decision, reason: userInitiated ? "policy" : "auto", batteryPercent: metrics.batteryPercent,
+              forceWallPowerCut: policy == .discharging)
     }
 
     @discardableResult
-    private func apply(_ decision: ChargingLimitDecision, reason: String) -> Bool {
+    func setSystemLimit(_ percent: Int) -> Bool {
+        guard PowerFlowPolicyStore.chargeControlMode == .followSystem else { return false }
+        let target = min(100, max(80, percent))
         guard snapshot.isSupported else {
             lastError = "本机不支持系统充电控制"
             return false
         }
+        let success = bcpt_charge_limit_set(Int32(target)) == 1
+        if success {
+            PowerFlowPolicyStore.maximumChargePercent = target
+            lastAppliedLimit = target
+            systemOverrideRestore = nil
+            systemOverrideTarget = nil
+            isActive = true
+            lastError = nil
+            refreshSnapshot()
+        } else {
+            lastError = "macOS 未接受 \(target)% 系统上限"
+        }
+        AppLog.write("system charge limit set target=\(target) success=\(success)")
+        return success
+    }
+
+    func setChargeControlMode(_ mode: PowerFlowPolicyStore.ChargeControlMode, metrics: SystemMetrics) async -> Bool {
+        guard mode != PowerFlowPolicyStore.chargeControlMode else { return true }
+        if mode == .custom {
+            refreshSnapshot()
+            let priorSetting = systemOverrideRestore ?? (snapshot.isEnabled, snapshot.limitPercent ?? 100)
+            let prior = priorSetting.enabled ? priorSetting.limit : 100
+            PowerFlowPolicyStore.savedSystemChargeLimit = prior
+            PowerFlowPolicyStore.savedSystemChargeLimitEnabled = priorSetting.enabled
+            if systemOverrideRestore != nil {
+                let restored = priorSetting.enabled
+                    ? bcpt_charge_limit_set(Int32(priorSetting.limit)) == 1
+                    : bcpt_charge_limit_disable() == 1
+                guard restored else {
+                    lastError = "先恢复系统原有充电设置失败；未切换到自定义模式"
+                    return false
+                }
+                systemOverrideRestore = nil
+                systemOverrideTarget = nil
+            }
+            PowerFlowPolicyStore.chargeControlMode = .custom
+            PowerFlowPolicyStore.balancedSailingActive = false
+            isActive = true
+            update(policy: PowerFlowPolicyStore.current, metrics: metrics, userInitiated: true)
+            AppLog.write("charge control mode custom saved-system=\(prior)")
+            return true
+        }
+
+        let restore = PowerFlowPolicyStore.savedSystemChargeLimit ?? PowerFlowPolicyStore.maximumChargePercent
+        let target = min(100, max(80, restore))
+        let shouldEnable = PowerFlowPolicyStore.savedSystemChargeLimitEnabled
+        let restored = shouldEnable
+            ? bcpt_charge_limit_set(Int32(target)) == 1
+            : bcpt_charge_limit_disable() == 1
+        guard restored else {
+            lastError = "恢复 macOS 原有充电上限 \(target)% 失败；仍保留自定义模式"
+            return false
+        }
+        guard await AdapterDischargeController.shared.setCutAndWait(false, reason: "restore-system-mode") else {
+            lastError = AdapterDischargeController.shared.lastError ?? "恢复外接电源失败；仍保留自定义模式"
+            return false
+        }
+        PowerFlowPolicyStore.maximumChargePercent = target
+        PowerFlowPolicyStore.savedSystemChargeLimit = nil
+        PowerFlowPolicyStore.savedSystemChargeLimitEnabled = false
+        PowerFlowPolicyStore.chargeControlMode = .followSystem
+        isActive = false
+        lastAppliedLimit = target
+        lastError = nil
+        refreshSnapshot()
+        AppLog.write("charge control mode system restored=\(target)")
+        return true
+    }
+
+    /// Safety hand-off before sleep/quit: restore the exact macOS setting that
+    /// existed before custom mode. The app re-applies its custom band after wake.
+    func restoreSystemSettingSynchronously(reason: String) {
+        if let override = systemOverrideRestore {
+            let restored = override.enabled
+                ? bcpt_charge_limit_set(Int32(override.limit)) == 1
+                : bcpt_charge_limit_disable() == 1
+            if restored {
+                systemOverrideRestore = nil
+                systemOverrideTarget = nil
+            }
+            AppLog.write("charging-limit priority handoff reason=\(reason) target=\(override.limit) enabled=\(override.enabled) success=\(restored)")
+        }
+        guard PowerFlowPolicyStore.chargeControlMode == .custom,
+              let prior = PowerFlowPolicyStore.savedSystemChargeLimit else { return }
+        let enabled = PowerFlowPolicyStore.savedSystemChargeLimitEnabled
+        let restored = enabled
+            ? bcpt_charge_limit_set(Int32(prior)) == 1
+            : bcpt_charge_limit_disable() == 1
+        AppLog.write("charging-limit custom handoff reason=\(reason) target=\(prior) enabled=\(enabled) success=\(restored)")
+    }
+
+    @discardableResult
+    private func apply(_ decision: ChargingLimitDecision, reason: String, batteryPercent: Int?,
+                       forceWallPowerCut: Bool = false) -> Bool {
+        guard snapshot.isSupported else {
+            lastError = "本机不支持系统充电控制"
+            return false
+        }
+        let isCustom = PowerFlowPolicyStore.chargeControlMode == .custom
         let target = ChargingLimitConstants.effectiveLimit(
-            policyLimit: decision.limitPercent, maximum: PowerFlowPolicyStore.maximumChargePercent
+            policyLimit: decision.limitPercent,
+            maximum: isCustom ? PowerFlowPolicyStore.balancedUpperPercent : PowerFlowPolicyStore.maximumChargePercent,
+            minimum: isCustom ? PowerFlowPolicyStore.balancedPercentRange.lowerBound : 80
         )
+        if isCustom {
+            let adapter = AdapterDischargeController.shared
+            adapter.refresh()
+            let shouldCut = target < 80 && (forceWallPowerCut || (batteryPercent.map { $0 > target } ?? false))
+            if target == lastAppliedLimit, adapter.isCut == shouldCut { return true }
+            pendingCustomTarget = (target, batteryPercent, reason, forceWallPowerCut)
+            guard customApplyTask == nil else { return true }
+            customApplyTask = Task { [weak self] in
+                guard let self else { return }
+                while let request = self.pendingCustomTarget {
+                    self.pendingCustomTarget = nil
+                    await self.applyCustomTarget(request.target, batteryPercent: request.battery, reason: request.reason,
+                                                 forceWallPowerCut: request.forceCut)
+                }
+                self.customApplyTask = nil
+            }
+            return true
+        }
         guard target != lastAppliedLimit else { return true }
         let success = bcpt_charge_limit_set(Int32(target)) == 1
         if success {
@@ -321,6 +595,52 @@ final class ChargingLimitController {
             "charging-limit apply target=\(target) reason=\(reason) success=\(success)"
         )
         return success
+    }
+
+    private func applyCustomTarget(_ target: Int, batteryPercent: Int?, reason: String, forceWallPowerCut: Bool) async {
+        let adapter = AdapterDischargeController.shared
+        let success: Bool
+        if target < 80 {
+            guard let batteryPercent else {
+                lastError = "读不到本机电量，未执行 80% 以下的自定义区间"
+                return
+            }
+            guard await adapter.installedHelperSupportsCustomChargeLimit() else {
+                lastError = "80% 以下需要更新电源辅助组件；请在自定义区间设置中安装"
+                AppLog.write("charging-limit custom target=\(target) skipped: privileged helper unavailable")
+                return
+            }
+            let result = await adapter.setCustomChargeLimit(target)
+            guard result.ok else {
+                lastError = AdapterDischargeController.humanReadableFailure(result.message)
+                AppLog.write("charging-limit custom target=\(target) helper failed \(result.message ?? "nil")")
+                return
+            }
+            let mustCutWallPower = forceWallPowerCut || batteryPercent > target
+            guard await adapter.setCutAndWait(mustCutWallPower, reason: "custom-limit-\(target)") else {
+                lastError = adapter.lastError ?? "无法安全切换外接电源"
+                return
+            }
+            success = true
+        } else {
+            success = bcpt_charge_limit_set(Int32(target)) == 1
+            guard success else {
+                lastError = "设置系统充电上限 \(target)% 失败"
+                return
+            }
+            // A native MCL target can handle the range again; make sure wall
+            // power is restored after writing the accepted native value.
+            guard await adapter.setCutAndWait(false, reason: "custom-native-limit-\(target)") else {
+                lastError = adapter.lastError ?? "未能恢复外接电源"
+                return
+            }
+        }
+        guard success else { return }
+        lastAppliedLimit = target
+        isActive = true
+        lastError = nil
+        refreshSnapshot()
+        AppLog.write("charging-limit custom apply target=\(target) battery=\(batteryPercent.map(String.init) ?? "unknown") reason=\(reason)")
     }
 
     /// Short suffix for the "Mac 供电" label.

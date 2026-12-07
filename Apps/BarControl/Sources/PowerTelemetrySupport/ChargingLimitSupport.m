@@ -2,6 +2,8 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
+#import <notify.h>
+#import <unistd.h>
 
 #include "PowerTelemetrySupport.h"
 
@@ -129,5 +131,77 @@ int bcpt_charge_limit_set(int percent) {
         BOOL applied = ((BOOL (*)(id, SEL, unsigned char, NSError **))objc_msgSend)(
             client, set_selector, clamped, &error);
         return (applied && error == nil) ? 1 : 0;
+    }
+}
+
+int bcpt_charge_limit_disable(void) {
+    @autoreleasepool {
+        id client = bcpt_charge_limit_client();
+        if (client == nil) {
+            return 0;
+        }
+        SEL disable_selector = NULL;
+        if (!bcpt_charge_limit_selector_available(client, "disableMCL:", &disable_selector)) {
+            return 0;
+        }
+        NSError *error = nil;
+        BOOL disabled = ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(client, disable_selector, &error);
+        if (!disabled || error != nil) {
+            return 0;
+        }
+        int current = 0;
+        return bcpt_charge_limit_read(&current) == 0 ? 1 : 0;
+    }
+}
+
+/// Apple only exposes 80...100 through PowerUISmartChargeClient. In custom
+/// mode, a root-installed helper may set PowerUIAgent's own lower-limit value,
+/// then ask the agent to reload and verify what the public read path reports.
+int bcpt_charge_limit_set_custom(int percent) {
+    @autoreleasepool {
+        if (geteuid() != 0 || percent < 50 || percent >= 80) {
+            return 0;
+        }
+
+        int current = 0;
+        if (bcpt_charge_limit_read(&current) != 1 || current < 80) {
+            // Establish native MCL ownership first; the system API accepts 80%.
+            if (bcpt_charge_limit_set(80) != 1) {
+                return 0;
+            }
+        }
+
+        CFStringRef domain = CFSTR("com.apple.smartcharging.topoffprotection");
+        CFStringRef key = CFSTR("mclLimitValue");
+        CFStringRef host = kCFPreferencesAnyHost;
+        CFPropertyListRef currentHostValue = CFPreferencesCopyValue(
+            key, domain, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
+        if (currentHostValue != NULL) {
+            host = kCFPreferencesCurrentHost;
+            CFRelease(currentHostValue);
+        }
+
+        int value = percent;
+        CFNumberRef number = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &value);
+        if (number == NULL) {
+            return 0;
+        }
+        CFPreferencesSetValue(key, number, domain, kCFPreferencesCurrentUser, host);
+        CFRelease(number);
+        if (!CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, host)) {
+            return 0;
+        }
+        if (notify_post("com.apple.smartcharging.defaultschanged") != NOTIFY_STATUS_OK) {
+            return 0;
+        }
+
+        for (int attempt = 0; attempt < 20; attempt++) {
+            usleep(100000);
+            current = 0;
+            if (bcpt_charge_limit_read(&current) == 1 && current == percent) {
+                return 1;
+            }
+        }
+        return 0;
     }
 }

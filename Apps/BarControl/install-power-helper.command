@@ -2,8 +2,8 @@
 # 安装「优先放电」辅助组件（一次性管理员密码）。
 #
 # 作用：把 barcontrol-power-helper 安装为 root 所有的特权 CLI，并写入
-# /etc/sudoers.d 免密白名单，让 Bar Control 在选择「优先放电」时能断开
-# 充电器（CHIE 键）让外接设备优先取电；切回其他策略或退出 App 时自动恢复。
+# /etc/sudoers.d 免密白名单，让 Bar Control 能控制 CHIE 电源切换与验证过的
+# 50–79% 自定义充电上限；系统原生 80–100% 仍通过 PowerUI 控制。
 #
 # 可重复运行；卸载请用 uninstall-power-helper.command。
 set -euo pipefail
@@ -33,10 +33,11 @@ echo "== 2/4 写入 sudoers 免密白名单 =="
 TMP_SUDOERS=$(/usr/bin/mktemp)
 trap '/bin/rm -f "$TMP_SUDOERS"' EXIT
 cat > "$TMP_SUDOERS" <<'EOF'
-# Bar Control 放电辅助组件：只允许下面这些固定命令免密执行。
+# Bar Control 电源辅助组件：只允许固定断电命令及 helper 校验的低于 80% 上限。
 Cmnd_Alias BARCONTROL_POWER_WRITE = /Library/PrivilegedHelperTools/barcontrol-power-helper discharge on, /Library/PrivilegedHelperTools/barcontrol-power-helper discharge off
-Cmnd_Alias BARCONTROL_POWER_READ = /Library/PrivilegedHelperTools/barcontrol-power-helper status, /Library/PrivilegedHelperTools/barcontrol-power-helper probe
-ALL ALL = NOPASSWD: BARCONTROL_POWER_WRITE, BARCONTROL_POWER_READ
+Cmnd_Alias BARCONTROL_POWER_CUSTOM_LIMIT = /Library/PrivilegedHelperTools/barcontrol-power-helper charge-limit *
+Cmnd_Alias BARCONTROL_POWER_READ = /Library/PrivilegedHelperTools/barcontrol-power-helper status, /Library/PrivilegedHelperTools/barcontrol-power-helper probe, /Library/PrivilegedHelperTools/barcontrol-power-helper check-custom-limit
+ALL ALL = NOPASSWD: BARCONTROL_POWER_WRITE, BARCONTROL_POWER_CUSTOM_LIMIT, BARCONTROL_POWER_READ
 EOF
 sudo /usr/sbin/visudo -c -f "$TMP_SUDOERS"
 sudo /usr/bin/install -m 440 -o root -g wheel "$TMP_SUDOERS" "$SUDOERS_FILE"

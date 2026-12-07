@@ -96,10 +96,13 @@ final class PowerMenuSectionView: NSView {
         let titleText = titleLabel.stringValue as NSString
         let measured = ceil(titleText.size(withAttributes: [.font: titleLabel.font!]).width) + 2
         let controlWidth = controls.preferredWidth
-        let rightInset: CGFloat = 12
-        let controlX = max(inset + 25 + measured + 12, width - controlWidth - rightInset)
+        // 省电按钮是圆角胶囊，右缘字形离 bounds 还有内边距；再多留 10pt
+        // 防止最后一个字符被菜单裁切。
+        let rightInset: CGFloat = 22
+        let titleStart = inset + 25
+        let controlX = max(titleStart + measured + 12, width - controlWidth - rightInset)
         titleLabel.frame = NSRect(x: inset + 25, y: 10,
-                                  width: max(0, controlX - inset - 25 - 10), height: 18)
+                                  width: max(0, controlX - titleStart - 10), height: 18)
         controls.frame = NSRect(x: controlX, y: 6, width: min(controlWidth, width - controlX - rightInset), height: 28)
         controls.layoutSubtreeIfNeeded()
         panel.frame = NSRect(x: 0, y: 40, width: width, height: panel.frame.height)

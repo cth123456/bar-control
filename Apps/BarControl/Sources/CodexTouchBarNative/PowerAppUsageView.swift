@@ -26,8 +26,9 @@ final class PowerAppUsageView: NSView {
     nonisolated static let minContentHeight: CGFloat = 20
     nonisolated static let rowHeight: CGFloat = 22
     var contentHeight: CGFloat {
-        rowCount == 0 ? Self.minContentHeight
-            : Self.minContentHeight + CGFloat(rowCount) * Self.rowHeight
+        // NSMenuItem.view 的高度在菜单创建时确定。进程采样发生在菜单打开后，
+        // 因此这里必须稳定；否则子视图长高会越过父菜单行，压住下面的组件。
+        Self.minContentHeight + Self.rowHeight
     }
     nonisolated static let highPowerThresholdWatts = 0.20
     /// 迟滞：已在列表里的应用跌破 0.10 W 才移除，新应用要超过 0.20 W 才进入。
@@ -176,12 +177,22 @@ final class PowerAppUsageView: NSView {
     override func layout() {
         super.layout()
         title.frame = NSRect(x: 0, y: 0, width: bounds.width, height: 16)
-        empty.frame = NSRect(x: 0, y: 0, width: bounds.width, height: 18)
-        for (index, row) in rows.enumerated() {
-            let y = Self.minContentHeight + CGFloat(index) * Self.rowHeight
-            row.0.frame = NSRect(x: 0, y: y, width: 16, height: 16)
-            row.1.frame = NSRect(x: 24, y: y - 1, width: max(0, bounds.width - 100), height: 18)
-            row.2.frame = NSRect(x: max(0, bounds.width - 72), y: y, width: 72, height: 16)
+        empty.frame = NSRect(
+            x: 0,
+            y: rowCount == 0 ? 0 : Self.minContentHeight,
+            width: bounds.width,
+            height: 18
+        )
+        let cellWidth = rowCount > 0 ? bounds.width / CGFloat(rowCount) : 0
+        for (index, row) in rows.enumerated() where index < rowCount {
+            let x = CGFloat(index) * cellWidth
+            let y = Self.minContentHeight
+            let valueWidth = min(72, max(48, cellWidth * 0.42))
+            let valueX = x + cellWidth - valueWidth
+            row.0.frame = NSRect(x: x, y: y, width: 16, height: 16)
+            row.1.frame = NSRect(x: x + 22, y: y - 1,
+                                 width: max(0, valueX - x - 28), height: 18)
+            row.2.frame = NSRect(x: valueX, y: y, width: valueWidth, height: 16)
         }
     }
 }

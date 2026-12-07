@@ -317,6 +317,42 @@ final class UpdateCheckerTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("backup.app").path))
     }
 
+    func testInstallScriptRestoresOldAppWhenCopyFails() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("install-rollback-test-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let target = root.appendingPathComponent("Installed.app", isDirectory: true)
+        try fm.createDirectory(at: target.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        try Data("old".utf8).write(to: target.appendingPathComponent("Contents/version.txt"))
+        let missingSource = root.appendingPathComponent("Missing.app", isDirectory: true)
+        let backup = root.appendingPathComponent("backup.app", isDirectory: true)
+        let script = UpdateInstaller.installScript(
+            source: missingSource,
+            target: target,
+            pid: try deadPID(),
+            relaunch: false,
+            backup: backup
+        )
+        let scriptURL = root.appendingPathComponent("install.sh")
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+
+        let runner = Process()
+        runner.executableURL = URL(fileURLWithPath: "/bin/sh")
+        runner.arguments = [scriptURL.path]
+        try runner.run()
+        runner.waitUntilExit()
+
+        XCTAssertNotEqual(runner.terminationStatus, 0)
+        XCTAssertTrue(fm.fileExists(atPath: target.path), "旧版 App 应被恢复")
+        XCTAssertEqual(
+            try String(contentsOf: target.appendingPathComponent("Contents/version.txt"), encoding: .utf8),
+            "old"
+        )
+        XCTAssertFalse(fm.fileExists(atPath: backup.path))
+    }
+
     private func deadPID() throws -> Int32 {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")

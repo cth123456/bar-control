@@ -1,5 +1,39 @@
 import Foundation
 
+/// 手动收起模块栏后的“暂停窗口”。
+/// 窗口内所有自动恢复路径都不得把模块栏弹回来；到期后恢复正常自动展示。
+struct ManualHideWindow: Equatable {
+    /// 0 表示一直隐藏，直到用户再次手动显示。
+    static let untilReopenedMinutes = 0
+
+    let minutes: Int
+    let startedAt: Date
+
+    var isForever: Bool { minutes == Self.untilReopenedMinutes }
+
+    var until: Date? {
+        guard !isForever else { return nil }
+        return startedAt.addingTimeInterval(Double(minutes) * 60)
+    }
+
+    func isHidden(at now: Date) -> Bool {
+        if isForever { return true }
+        guard let until else { return true }
+        return now < until
+    }
+
+    var label: String {
+        if isForever { return "直到手动打开" }
+        switch minutes {
+        case 15: return "15 分钟"
+        case 30: return "30 分钟"
+        case 60: return "1 小时"
+        case 180: return "3 小时"
+        default: return "\(minutes) 分钟"
+        }
+    }
+}
+
 /// 什么时候自动把模块栏呈现到触控栏。
 /// 把独立语义拆开：常驻（唤醒/启动恢复）、让位（前台应用需要中间区域）、
 /// 自愈（运行中补呈现）、fn 模式修复。

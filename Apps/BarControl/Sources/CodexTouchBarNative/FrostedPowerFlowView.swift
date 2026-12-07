@@ -394,6 +394,7 @@ final class PowerFlowPanelView: NSView {
     /// full specifications live in the 接口与线缆详情 window.
     private func updateInterfaceRows() {
         if PowerDiagnosis.isUnderpowered(metrics),
+           !PowerDiagnosis.isIntentionalTrickle(metrics, policy: PowerFlowPolicyStore.current),
            let input = metrics.inputWatts,
            let load = metrics.systemWatts ?? metrics.sourceWatts {
             let verdict = PowerDiagnosis.verdict(specs: interfaceSpecs, metrics: metrics)

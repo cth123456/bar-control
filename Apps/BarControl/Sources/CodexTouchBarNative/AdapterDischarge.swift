@@ -1,11 +1,8 @@
 import Foundation
 import PowerTelemetrySupport
 
-/// Controls the charger disconnect ("优先放电") through the optional
-/// privileged helper `barcontrol-power-helper`, installed once with
-/// install-power-helper.command. Every write is verified by reading the
-/// CHIE key back, and any disconnect this app owns is restored on quit,
-/// on policy change, and when the Mac drops below 20%.
+/// Restores a legacy charger disconnect made by an older Bar Control policy.
+/// Current power-allocation policies never disconnect the wall charger.
 @MainActor
 final class AdapterDischargeController {
     static let shared = AdapterDischargeController()
@@ -17,14 +14,15 @@ final class AdapterDischargeController {
     private(set) var isCut = false
     private(set) var lastError: String?
     private var isBusy = false
+    private var lastCutAttemptAt = Date.distantPast
+    private var lastAttemptedCut: Bool?
+    private var lastFailureNoticeAt: [Bool: Date] = [:]
 
     private init() {
         refresh()
-        if UserDefaults.standard.bool(forKey: Self.ownedCutKey),
-           PowerFlowPolicyStore.current != .discharging {
-            // A previous run left the charger disconnected but the standing
-            // policy no longer asks for it (or the app quit uncleanly while
-            // charging was selected); restore first.
+        if UserDefaults.standard.bool(forKey: Self.ownedCutKey) {
+            // Restore any disconnect left by an older build, regardless of
+            // the currently selected power-allocation policy.
             setCut(false, reason: "startup-restore")
         }
     }
@@ -41,54 +39,50 @@ final class AdapterDischargeController {
         }
     }
 
-    /// Balances the charger against the selected policy. Only a fresh user
-    /// selection starts a disconnect; recovering to any other policy always
-    /// reconnects.
-    func handlePolicySelection(_ policy: PowerFlowPolicy) {
+    /// Applies a user-selected policy to the optional adapter cut.
+    func handlePolicySelection(_ policy: PowerFlowPolicy, metrics: SystemMetrics) {
+        reconcile(policy: policy, metrics: metrics, reason: "policy-selection")
+    }
+
+    /// Keeps the privileged adapter state aligned with automatic policy changes
+    /// and safety thresholds. Unknown Mac battery level fails safe: do not cut.
+    func maintainSafety(policy: PowerFlowPolicy, metrics: SystemMetrics) {
+        reconcile(policy: policy, metrics: metrics, reason: "policy-maintenance")
+    }
+
+    private func reconcile(policy: PowerFlowPolicy, metrics: SystemMetrics, reason: String) {
+        // Custom charge-band control owns CHIE while active; its MCL state machine
+        // applies the adapter transition at the selected lower/upper thresholds.
+        guard PowerFlowPolicyStore.chargeControlMode != .custom else { return }
         refresh()
-        if policy == .discharging {
-            guard helperInstalled else {
-                lastError = "未安装放电组件"
-                return
+        let shouldCut = Self.shouldKeepCut(
+            policy: policy,
+            macBatteryPercent: metrics.batteryPercent
+        )
+        guard shouldCut else {
+            if ownedCut {
+                setCut(false, reason: "\(reason)-restore")
+            } else {
+                lastError = nil
             }
-            setCut(true, reason: "policy-discharge")
-        } else if ownedCut {
-            setCut(false, reason: "policy-\(policy)")
+            return
         }
+        guard helperInstalled else {
+            let error = "未安装放电组件"
+            lastError = error
+            reportFailure(cut: true, message: error)
+            return
+        }
+        // Never claim or later restore a cut made by another utility.
+        guard !isCut else { return }
+        setCut(true, reason: reason)
     }
 
     static func shouldKeepCut(
         policy: PowerFlowPolicy,
         macBatteryPercent: Int?
     ) -> Bool {
-        guard policy == .discharging else { return false }
-        if let macBatteryPercent, macBatteryPercent < 20 { return false }
-        return true
-    }
-
-    /// Runs on every metrics refresh: only an owned disconnect is managed,
-    /// and a low Mac battery always reconnects so the system's own <20%
-    /// charging rule can take over.
-    func maintainSafety(policy: PowerFlowPolicy, metrics: SystemMetrics) {
-        refresh()
-        guard ownedCut else { return }
-        if !Self.shouldKeepCut(policy: policy, macBatteryPercent: metrics.batteryPercent) {
-            setCut(false, reason: "safety-restore")
-        }
-    }
-
-    /// Applies the standing policy once per app run. Quitting always
-    /// reconnects the charger, so a launch with 优先放电 selected re-cuts it
-    /// (never below 20% Mac battery).
-    private var appliedStandingPolicy = false
-    func applyStandingPolicyIfNeeded(policy: PowerFlowPolicy, metrics: SystemMetrics) {
-        guard !appliedStandingPolicy else { return }
-        appliedStandingPolicy = true
-        guard policy == .discharging, helperInstalled else { return }
-        guard let percent = metrics.batteryPercent, percent >= 20 else { return }
-        refresh()
-        guard !isCut else { return }
-        setCut(true, reason: "standing-policy")
+        false
     }
 
     struct HelperResult: Sendable {
@@ -98,12 +92,18 @@ final class AdapterDischargeController {
 
     func setCut(_ cut: Bool, reason: String) {
         guard helperInstalled else {
-            lastError = "未安装放电组件"
+            let error = "未安装放电组件"
+            lastError = error
             AppLog.write("adapter-cut \(cut ? "on" : "off") skipped reason=\(reason) error=helper-missing")
+            reportFailure(cut: cut, message: error)
             return
         }
         guard !isBusy else { return }
+        let cooldown: TimeInterval = cut ? 15 : 5
+        if lastAttemptedCut == cut, Date().timeIntervalSince(lastCutAttemptAt) < cooldown { return }
         isBusy = true
+        lastAttemptedCut = cut
+        lastCutAttemptAt = Date()
         Task { [weak self] in
             let result = await Self.runHelper(["discharge", cut ? "on" : "off"])
             guard let self else { return }
@@ -126,8 +126,20 @@ final class AdapterDischargeController {
                 AppLog.write(
                     "adapter-cut \(cut ? "on" : "off") failed reason=\(reason) helper=\(result.message ?? "nil") chie=\(readBack ? String(raw) : "unreadable")"
                 )
+                self.reportFailure(cut: cut, message: self.lastError ?? "放电辅助组件执行失败")
             }
         }
+    }
+
+    private func reportFailure(cut: Bool, message: String) {
+        let now = Date()
+        guard now.timeIntervalSince(lastFailureNoticeAt[cut] ?? .distantPast) >= 900 else { return }
+        lastFailureNoticeAt[cut] = now
+        PowerNotification.post(
+            title: cut ? "优先放电未生效" : "充电器未能恢复",
+            body: message,
+            identifier: cut ? "barcontrol-adapter-cut-failed" : "barcontrol-adapter-restore-failed"
+        )
     }
 
     /// The helper prints one JSON line; surface its "note" instead of the
@@ -149,10 +161,11 @@ final class AdapterDischargeController {
     // MARK: - One-time privileged install
 
     private static let sudoersTemplate = """
-    # Bar Control 放电辅助组件：只允许下面这些固定命令免密执行。
+    # Bar Control 电源辅助组件：允许固定断电命令及经 helper 校验的低于 80% 上限。
     Cmnd_Alias BARCONTROL_POWER_WRITE = /Library/PrivilegedHelperTools/barcontrol-power-helper discharge on, /Library/PrivilegedHelperTools/barcontrol-power-helper discharge off
-    Cmnd_Alias BARCONTROL_POWER_READ = /Library/PrivilegedHelperTools/barcontrol-power-helper status, /Library/PrivilegedHelperTools/barcontrol-power-helper probe
-    ALL ALL = NOPASSWD: BARCONTROL_POWER_WRITE, BARCONTROL_POWER_READ
+    Cmnd_Alias BARCONTROL_POWER_CUSTOM_LIMIT = /Library/PrivilegedHelperTools/barcontrol-power-helper charge-limit *
+    Cmnd_Alias BARCONTROL_POWER_READ = /Library/PrivilegedHelperTools/barcontrol-power-helper status, /Library/PrivilegedHelperTools/barcontrol-power-helper probe, /Library/PrivilegedHelperTools/barcontrol-power-helper check-custom-limit
+    ALL ALL = NOPASSWD: BARCONTROL_POWER_WRITE, BARCONTROL_POWER_CUSTOM_LIMIT, BARCONTROL_POWER_READ
     """
 
     /// Source binary: the app bundle's own copy, or the sibling build product
@@ -179,7 +192,6 @@ final class AdapterDischargeController {
     /// authorization prompt (`osascript ... with administrator privileges`).
     /// Returns true on success; a user-cancelled prompt reports false.
     func installHelper() async -> Bool {
-        if helperInstalled { return true }
         guard let source = Self.bundledHelperPath() else {
             lastError = "找不到内置放电组件"
             AppLog.write("install-helper failed: bundled binary missing")
@@ -208,7 +220,7 @@ final class AdapterDischargeController {
             try script.write(to: scriptURL, atomically: true, encoding: .utf8)
             let result = await Self.runOsascript(
                 scriptPath: scriptURL.path,
-                prompt: "Bar Control 需要一次性安装放电辅助组件（用于「优先放电」断开充电器）"
+                prompt: "Bar Control 需要更新电源辅助组件（用于 80% 以下的自定义充电区间）"
             )
             try? FileManager.default.removeItem(at: sudoersURL)
             try? FileManager.default.removeItem(at: scriptURL)
@@ -234,6 +246,63 @@ final class AdapterDischargeController {
             AppLog.write("install-helper error: \(error.localizedDescription)")
             return false
         }
+    }
+
+    func installedHelperSupportsCustomChargeLimit() async -> Bool {
+        guard helperInstalled else { return false }
+        return await Task.detached(priority: .utility) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: Self.helperPath)
+            process.arguments = ["version"]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = FileHandle.nullDevice
+            do { try process.run() } catch { return false }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            let output = String(data: data, encoding: .utf8) ?? ""
+            return process.terminationStatus == 0 && output.contains("custom-charge-limit")
+        }.value
+    }
+
+    func ensureCustomChargeHelper() async -> Bool {
+        if await installedHelperSupportsCustomChargeLimit() {
+            let permission = await Self.runHelper(["check-custom-limit"])
+            if permission.ok { return true }
+        }
+        guard await installHelper(), lastError == nil else { return false }
+        guard await installedHelperSupportsCustomChargeLimit() else { return false }
+        let permission = await Self.runHelper(["check-custom-limit"])
+        return permission.ok
+    }
+
+    func setCustomChargeLimit(_ percent: Int) async -> HelperResult {
+        guard (50..<80).contains(percent) else {
+            return HelperResult(ok: false, message: "低于 80% 的辅助上限必须在 50–79%")
+        }
+        return await Self.runHelper(["charge-limit", String(percent)])
+    }
+
+    func setCutAndWait(_ cut: Bool, reason: String) async -> Bool {
+        refresh()
+        if isCut == cut { return true }
+        guard helperInstalled else {
+            lastError = "未安装电源辅助组件"
+            return false
+        }
+        let result = await Self.runHelper(["discharge", cut ? "on" : "off"])
+        var raw: UInt8 = 0
+        let readBack = bcpt_adapter_control_read(&raw) == 1
+        guard result.ok, readBack, (raw != 0) == cut else {
+            lastError = Self.humanReadableFailure(result.message)
+            AppLog.write("adapter-cut custom-range failed reason=\(reason) helper=\(result.message ?? "nil")")
+            return false
+        }
+        isCut = cut
+        lastError = nil
+        UserDefaults.standard.set(cut, forKey: Self.ownedCutKey)
+        AppLog.write("adapter-cut custom-range \(cut ? "on" : "off") reason=\(reason) verified")
+        return true
     }
 
     nonisolated private static func runOsascript(

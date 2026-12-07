@@ -36,4 +36,22 @@ final class TouchBarPresentationPolicyTests: XCTestCase {
             persistent: false, yieldingToApp: false, systemOwnsTouchBar: false
         ))
     }
+
+    func testManualHideWindowExpiresAndCanBeForever() {
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let halfHour = ManualHideWindow(minutes: 30, startedAt: start)
+        XCTAssertTrue(halfHour.isHidden(at: start.addingTimeInterval(60)))
+        XCTAssertTrue(halfHour.isHidden(at: start.addingTimeInterval(29 * 60)))
+        XCTAssertFalse(halfHour.isHidden(at: start.addingTimeInterval(31 * 60)))
+        XCTAssertEqual(halfHour.label, "30 分钟")
+
+        let forever = ManualHideWindow(
+            minutes: ManualHideWindow.untilReopenedMinutes,
+            startedAt: start
+        )
+        XCTAssertTrue(forever.isForever)
+        XCTAssertNil(forever.until)
+        XCTAssertTrue(forever.isHidden(at: start.addingTimeInterval(365 * 24 * 3600)))
+        XCTAssertEqual(forever.label, "直到手动打开")
+    }
 }

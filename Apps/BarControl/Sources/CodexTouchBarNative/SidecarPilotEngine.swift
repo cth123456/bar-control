@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import ObjectiveC.runtime
 
 /// Bar Control 内置的随航连接引擎。以前这些动作由可选的「随航管家.app」执行，
 /// 现在连接、断开、设备发现、状态与诊断都收敛到主 App。
@@ -27,8 +28,11 @@ enum SidecarPilotEngine {
 
         var timeout: TimeInterval {
             switch self {
-            case .direct: return 8
-            case .reconnect: return 8
+            // SidecarCore may return DeviceTimedOut after ~10 seconds. An 8s
+            // local timeout leaves the original request in flight while the
+            // next retry starts, so wait for its real callback first.
+            case .direct: return 20
+            case .reconnect: return 20
             case .systemUI: return 20
             }
         }
@@ -76,10 +80,18 @@ enum SidecarPilotEngine {
 
         final class CallbackBox {
             private let lock = NSLock()
-            private var stored = ""
-            var message: String {
-                get { lock.lock(); defer { lock.unlock() }; return stored }
-                set { lock.lock(); stored = newValue; lock.unlock() }
+            private var storedMessage: String?
+
+            var completedMessage: String? {
+                lock.lock()
+                defer { lock.unlock() }
+                return storedMessage
+            }
+
+            func complete(_ message: String) {
+                lock.lock()
+                storedMessage = message
+                lock.unlock()
             }
         }
 
@@ -110,6 +122,23 @@ enum SidecarPilotEngine {
             (object(target, name) as? [NSObject]) ?? []
         }
 
+        /// `allDevices` can be a cached relay snapshot. Force a fresh relay
+        /// fetch before making connection decisions; fall back only on older
+        /// macOS versions without this selector.
+        private static func relayDevices(forceRefresh: Bool) -> [NSObject]? {
+            guard let type = NSClassFromString("SidecarDevice") as? NSObject.Type else { return nil }
+            let selectorName = forceRefresh ? "allDevicesByForcingFetchFromRelay:" : "allDevices"
+            let selector = NSSelectorFromString(selectorName)
+            guard type.responds(to: selector) else { return nil }
+            if forceRefresh {
+                guard let method = class_getClassMethod(type, selector) else { return nil }
+                typealias Fetch = @convention(c) (AnyClass, Selector, Bool) -> Unmanaged<AnyObject>?
+                let fetch = unsafeBitCast(method_getImplementation(method), to: Fetch.self)
+                return fetch(type, selector, true)?.takeUnretainedValue() as? [NSObject] ?? []
+            }
+            return type.perform(selector)?.takeUnretainedValue() as? [NSObject] ?? []
+        }
+
         private static func name(of device: NSObject) -> String {
             ((object(device, "name") as? String) ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -126,10 +155,15 @@ enum SidecarPilotEngine {
                 devices(manager, "recentDevices"),
                 devices(manager, "devices"),
             ]
-            if let type = NSClassFromString("SidecarDevice") as? NSObject.Type,
-               let discovered = type.perform(NSSelectorFromString("allDevices"))?.takeUnretainedValue() as? [NSObject] {
-                pools.append(discovered)
-            }
+            pools.append(relayDevices(forceRefresh: true) ?? relayDevices(forceRefresh: false) ?? [])
+            return Array(Set(pools.flatMap { $0.map(name(of:)) }.filter { !$0.isEmpty }))
+                .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        }
+
+        static func connectableDeviceNames() -> [String] {
+            guard let manager else { return [] }
+            let fresh = relayDevices(forceRefresh: true)
+            let pools = [devices(manager, "connectedDevices"), fresh ?? devices(manager, "devices")]
             return Array(Set(pools.flatMap { $0.map(name(of:)) }.filter { !$0.isEmpty }))
                 .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
         }
@@ -148,7 +182,15 @@ enum SidecarPilotEngine {
             return devices(manager, "connectedDevices").contains { matches(name(of: $0), deviceName) }
         }
 
-        static func hasSidecarDisplay() -> Bool {
+        static func waitForDevice(named deviceName: String, timeout: TimeInterval) async -> Bool {
+            await findDevice(named: deviceName, pollFor: timeout) != nil
+        }
+
+        static func hasSidecarDisplay() async -> Bool {
+            await Task.detached(priority: .utility) { readSidecarDisplay() }.value
+        }
+
+        private nonisolated static func readSidecarDisplay() -> Bool {
             let task = Process()
             task.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
             task.arguments = ["SPDisplaysDataType", "-json"]
@@ -165,30 +207,28 @@ enum SidecarPilotEngine {
             }
         }
 
-        static func isConnected(_ deviceName: String) -> Bool {
-            isRegistered(deviceName) && hasSidecarDisplay()
+        static func isConnected(_ deviceName: String) async -> Bool {
+            guard isRegistered(deviceName) else { return false }
+            return await hasSidecarDisplay()
         }
 
-        private static func findDevice(named deviceName: String, pollFor seconds: TimeInterval) -> NSObject? {
+        private static func findDevice(named deviceName: String, pollFor seconds: TimeInterval) async -> NSObject? {
             guard let manager else { return nil }
             let deadline = Date().addingTimeInterval(seconds)
             while true {
-                var pools = [devices(manager, "connectedDevices"), devices(manager, "devices")]
-                if let type = NSClassFromString("SidecarDevice") as? NSObject.Type,
-                   let discovered = type.perform(NSSelectorFromString("allDevices"))?.takeUnretainedValue() as? [NSObject] {
-                    pools.append(discovered)
-                }
+                let fresh = relayDevices(forceRefresh: true)
+                let pools = [fresh ?? devices(manager, "devices"), devices(manager, "connectedDevices")]
                 for pool in pools {
                     if let hit = pool.first(where: { matches(name(of: $0), deviceName) }) { return hit }
                 }
                 if Date() >= deadline { return nil }
-                Thread.sleep(forTimeInterval: 0.4)
+                try? await Task.sleep(for: .milliseconds(500))
             }
         }
 
-        static func setConnected(_ connected: Bool, device deviceName: String, timeout: TimeInterval) -> CommandResult {
+        static func setConnected(_ connected: Bool, device deviceName: String, timeout: TimeInterval) async -> CommandResult {
             guard let manager else { return CommandResult(status: 1, output: "系统随航接口不可用") }
-            guard let device = findDevice(named: deviceName, pollFor: connected ? 3 : 0) else {
+            guard let device = await findDevice(named: deviceName, pollFor: connected ? 3 : 0) else {
                 return CommandResult(status: 1, output: "未找到随航设备 \(deviceName)")
             }
             let selectorName = connected ? "connectToDevice:completion:" : "disconnectFromDevice:completion:"
@@ -196,19 +236,21 @@ enum SidecarPilotEngine {
             guard manager.responds(to: selector) else {
                 return CommandResult(status: 1, output: "系统接口不支持 \(selectorName)")
             }
-            let done = DispatchSemaphore(value: 0)
             let box = CallbackBox()
             let completion: @convention(block) (AnyObject?) -> Void = { error in
-                box.message = error.map { "\($0)" } ?? ""
-                done.signal()
+                box.complete(error.map { "\($0)" } ?? "")
             }
             _ = manager.perform(selector, with: device, with: unsafeBitCast(completion, to: AnyObject.self))
-            guard done.wait(timeout: .now() + timeout) == .success else {
-                return CommandResult(status: 124, output: "\(connected ? "连接" : "断开")请求超时")
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if let message = box.completedMessage {
+                    return message.isEmpty
+                        ? CommandResult(status: 0, output: connected ? "on" : "off")
+                        : CommandResult(status: 1, output: message)
+                }
+                try? await Task.sleep(for: .milliseconds(25))
             }
-            return box.message.isEmpty
-                ? CommandResult(status: 0, output: connected ? "on" : "off")
-                : CommandResult(status: 1, output: box.message)
+            return CommandResult(status: 124, output: "\(connected ? "连接" : "断开")请求超时")
         }
     }
 
@@ -275,6 +317,16 @@ enum SidecarPilotEngine {
 
     static var isPipelineRunning: Bool { pipelineRunning }
 
+    nonisolated static let deviceDiscoveryTimeout: TimeInterval = 12
+
+    static func methodPlan(deviceDiscovered: Bool, orderedMethods: [Method]) -> [Method] {
+        deviceDiscovered ? orderedMethods : [.systemUI]
+    }
+
+    static func shouldDisconnectBeforeReconnect(targetIsConnected: Bool) -> Bool {
+        targetIsConnected
+    }
+
     static func connect(repair: Bool = false, onStage: @escaping @MainActor (String, String) -> Void) async -> Result {
         guard !pipelineRunning else { return Result(success: false, message: "随航操作正在进行", detail: "请稍候") }
         pipelineRunning = true
@@ -289,11 +341,11 @@ enum SidecarPilotEngine {
         // 旧随航管家的语义：设备登记 + Sidecar Display 实际存在才算连接成功。
         // 设备已登记但显示器没建立时必须继续重建，不能报“未重复连接”。
         let registeredBefore = Bridge.isRegistered(device)
-        let displayBefore = Bridge.hasSidecarDisplay()
+        let displayBefore = await Bridge.hasSidecarDisplay()
         if registeredBefore && displayBefore {
             if repair {
                 onStage("正在重建随航连接…", "断开现有会话")
-                let cut = Bridge.setConnected(false, device: device, timeout: 8)
+                let cut = await Bridge.setConnected(false, device: device, timeout: 8)
                 guard cut.status == 0, await waitForDisconnection(timeout: 12) else {
                     let result = Result(success: false, message: "随航断开失败", detail: "未执行重连")
                     finish(result, source: "Bar Control")
@@ -308,7 +360,7 @@ enum SidecarPilotEngine {
         } else if registeredBefore {
                 // 设备登记了但显示器没建立：走一次断开重连，而不是谎报已连接。
                 onStage("正在重建随航连接…", "设备已登记但显示器未建立")
-                let cut = Bridge.setConnected(false, device: device, timeout: 8)
+                let cut = await Bridge.setConnected(false, device: device, timeout: 8)
                 if cut.status == 0 {
                     _ = await waitForDisconnection(timeout: 12)
                     await sleepCheckingCancel(1.5)
@@ -317,7 +369,16 @@ enum SidecarPilotEngine {
                 }
         }
 
-        let methods = orderedMethods()
+        onStage("等待 macOS 发现 iPad…", "最长 12 秒")
+        let deviceDiscovered = await Bridge.waitForDevice(
+            named: device,
+            timeout: Self.deviceDiscoveryTimeout
+        )
+        let methods = Self.methodPlan(deviceDiscovered: deviceDiscovered, orderedMethods: orderedMethods())
+        if !deviceDiscovered {
+            AppLog.write("sidecar target not discoverable after \(Int(Self.deviceDiscoveryTimeout))s target=\(device) available=\(Bridge.availableDeviceNames())")
+        }
+        var lastCommandOutput = ""
         for index in methods.indices {
             let method = methods[index]
             if cancelled {
@@ -325,10 +386,11 @@ enum SidecarPilotEngine {
                 finish(result, source: "Bar Control")
                 return result
             }
-            onStage("\(method.label)中…", "\(index + 1)/3")
+            onStage("\(method.label)中…", "\(index + 1)/\(methods.count)")
             let started = Date()
             let command = await perform(method, device: device)
-            let success = await waitForConnection(timeout: method.timeout)
+            let verificationTimeout = command.status == 0 ? method.timeout : 1.5
+            let success = await waitForConnection(timeout: verificationTimeout)
             record(method: method, success: success, duration: Date().timeIntervalSince(started))
             if success {
                 saveLastConnectionMethod(method.label, device: device)
@@ -336,14 +398,33 @@ enum SidecarPilotEngine {
                 finish(result, source: "Bar Control")
                 return result
             }
-            if command.status != 0 { log("\(method.rawValue) failed=\(command.output)") }
+            if command.status != 0 {
+                lastCommandOutput = command.output
+                log("\(method.rawValue) failed=\(command.output)")
+            }
+            // A timed-out SidecarCore request has no cancellation API. Do not
+            // overlap it with another private request or a UI click.
+            if command.status == 124 { break }
         }
-        let result = Result(
-            success: false,
-            message: Bridge.isAvailable ? "三种方式均未连上 iPad" : "系统随航接口不可用",
-            detail: "请检查设备名称、账户与显示器设置"
-        )
-        saveLastConnectionMethod("失败（直连、重连、系统设置）", device: device)
+        let discoveredNames = Bridge.connectableDeviceNames()
+        let targetIsDiscovered = discoveredNames.contains {
+            $0.compare(device, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+        }
+        let result: Result
+        if !Bridge.isAvailable {
+            result = Result(success: false, message: "系统随航接口不可用", detail: "macOS 未提供 SidecarCore 设备管理器")
+        } else if discoveredNames.isEmpty {
+            result = Result(success: false, message: "macOS 尚未发现 iPad", detail: "SidecarCore 设备列表为空；仅开启 Wi‑Fi 和蓝牙不代表随航设备已就绪")
+        } else if !targetIsDiscovered {
+            result = Result(success: false, message: "目标设备名称不匹配", detail: "目标：\(device)；系统发现：\(discoveredNames.joined(separator: "、"))")
+        } else {
+            result = Result(
+                success: false,
+                message: "已发现 iPad，但随航连接失败",
+                detail: lastCommandOutput.isEmpty ? "系统连接请求未建立 Sidecar Display" : lastCommandOutput
+            )
+        }
+        saveLastConnectionMethod("失败（\(methods.map(\.label).joined(separator: "、"))）", device: device)
         finish(result, source: "Bar Control")
         return result
     }
@@ -360,7 +441,7 @@ enum SidecarPilotEngine {
             return result
         }
         onStage("断开随航中…", "SidecarCore")
-        let command = Bridge.setConnected(false, device: device, timeout: 8)
+        let command = await Bridge.setConnected(false, device: device, timeout: 8)
         guard command.status == 0 else {
             let result = Result(success: false, message: "随航断开失败", detail: command.output)
             finish(result, source: "Bar Control")
@@ -409,13 +490,16 @@ enum SidecarPilotEngine {
     private static func perform(_ method: Method, device: String) async -> CommandResult {
         switch method {
         case .direct:
-            return Bridge.setConnected(true, device: device, timeout: method.timeout)
+            return await Bridge.setConnected(true, device: device, timeout: method.timeout)
         case .reconnect:
-            if Bridge.isRegistered(device) {
-                _ = Bridge.setConnected(false, device: device, timeout: 8)
+            // Never disconnect a merely discovered/cached device. That can
+            // evict it from the relay list; reset only a real active session.
+            if Self.shouldDisconnectBeforeReconnect(targetIsConnected: Bridge.isRegistered(device)) {
+                let reset = await Bridge.setConnected(false, device: device, timeout: 8)
+                AppLog.write("sidecar reconnect reset status=\(reset.status) output=\(reset.output)")
             }
             await sleepCheckingCancel(2)
-            return Bridge.setConnected(true, device: device, timeout: method.timeout)
+            return await Bridge.setConnected(true, device: device, timeout: method.timeout)
         case .systemUI:
             guard AXIsProcessTrusted() else { return CommandResult(status: 77, output: "需要辅助功能权限") }
             guard let script = systemScriptURL else { return CommandResult(status: 2, output: "缺少系统连接脚本") }
@@ -438,7 +522,7 @@ enum SidecarPilotEngine {
         let device = loadTargetDevice()
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            if Bridge.isConnected(device) { return true }
+            if await Bridge.isConnected(device) { return true }
             // system_profiler 是子进程，0.75s 间隔与旧版一致，避免高频扫描。
             try? await Task.sleep(for: .milliseconds(750))
         }
@@ -446,16 +530,16 @@ enum SidecarPilotEngine {
     }
 
     private static func waitForDisconnection(timeout: TimeInterval) async -> Bool {
-        let device = loadTargetDevice()
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            if !Bridge.isRegistered(device) {
-                // 设备登记已消失，但仍需等 Sidecar Display 真正移除。
-                if !Bridge.hasSidecarDisplay() { return true }
-            }
-            try? await Task.sleep(for: .milliseconds(400))
+            // Universal Control can take over as soon as the Sidecar display
+            // disappears, even while SidecarCore still retains a stale device
+            // registration. Waiting for both signals needlessly held the
+            // toggle busy for the full timeout.
+            if !(await Bridge.hasSidecarDisplay()) { return true }
+            try? await Task.sleep(for: .milliseconds(600))
         }
-        return !Bridge.isRegistered(device) && !Bridge.hasSidecarDisplay()
+        return !(await Bridge.hasSidecarDisplay())
     }
 
     private static func sleepCheckingCancel(_ seconds: TimeInterval) async {

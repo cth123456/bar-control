@@ -43,15 +43,50 @@ print "发布 Bar Control $VERSION (build $BUILD)"
 
 APP_BUNDLE="$PROJECT_DIR/dist/Bar Control.app"
 ZIP="$PROJECT_DIR/dist/BarControl-$VERSION.zip"
+DMG="$PROJECT_DIR/dist/BarControl-$VERSION.dmg"
 ASSET_URL="https://github.com/cth123456/bar-control/releases/download/$TAG/BarControl-$VERSION.zip"
+NOTARY_PROFILE=${BARCONTROL_NOTARY_PROFILE:-}
 
 if [[ "$DRY_RUN" == "1" ]]; then
-    print "[dry-run] $PROJECT_DIR/build.command"
+    print "[dry-run] BARCONTROL_DISTRIBUTION_BUILD=1 $PROJECT_DIR/build.command"
     print "[dry-run] ditto -c -k --sequesterRsrc --keepParent '$APP_BUNDLE' $ZIP"
+    print "[dry-run] notarytool submit $ZIP --keychain-profile <BARCONTROL_NOTARY_PROFILE> --wait"
+    print "[dry-run] stapler staple '$APP_BUNDLE'"
+    print "[dry-run] hdiutil create $DMG (app + Applications shortcut); notarize and staple DMG"
     print "[dry-run] 写入 asset_url / sha256 / asset_size 到 docs/updates.json"
 else
-    "$PROJECT_DIR/build.command" >/dev/null
+    [[ -n "$NOTARY_PROFILE" ]] \
+        || fail "缺少 BARCONTROL_NOTARY_PROFILE；GitHub 公共发布需要 Developer ID 签名并完成 Apple 公证"
+    BARCONTROL_DISTRIBUTION_BUILD=1 "$PROJECT_DIR/build.command" >/dev/null
+    [[ ! -e "$APP_BUNDLE/Contents/embedded.provisionprofile" ]] \
+        || fail "公共 App 不得包含设备绑定的 embedded.provisionprofile"
+    APP_ENTITLEMENTS=$(/usr/bin/codesign -d --entitlements :- "$APP_BUNDLE" 2>/dev/null || true)
+    [[ "$APP_ENTITLEMENTS" != *"com.apple.developer.icloud"* ]] \
+        || fail "公共 App 仍包含 CloudKit development entitlement"
+    /usr/bin/codesign --verify --deep --strict "$APP_BUNDLE" \
+        || fail "Bar Control 公共包签名验证失败"
+
+    # Notarize the signed app before producing either public download asset.
     /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP"
+    /usr/bin/xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+    /usr/bin/xcrun stapler staple "$APP_BUNDLE"
+    /usr/bin/xcrun stapler validate "$APP_BUNDLE"
+    /usr/bin/spctl --assess --type execute --verbose=4 "$APP_BUNDLE"
+
+    # The zip contains the stapled app; the DMG is a drag-to-Applications installer.
+    /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP"
+    DMG_STAGING=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/BarControlDMG.XXXXXX")
+    trap '/bin/rm -rf "$DMG_STAGING"' EXIT
+    /usr/bin/ditto --rsrc --extattr "$APP_BUNDLE" "$DMG_STAGING/Bar Control.app"
+    /bin/ln -s /Applications "$DMG_STAGING/Applications"
+    /usr/bin/hdiutil create \
+        -volname "Bar Control $VERSION" \
+        -srcfolder "$DMG_STAGING" \
+        -ov -format UDZO "$DMG"
+    /usr/bin/xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+    /usr/bin/xcrun stapler staple "$DMG"
+    /usr/bin/xcrun stapler validate "$DMG"
+
     SHA256=$(/usr/bin/shasum -a 256 "$ZIP" | /usr/bin/awk '{print $1}')
     VERSION="$VERSION" ASSET_URL="$ASSET_URL" SHA256="$SHA256" ZIP="$ZIP" python3 - <<'PY'
 import json, os, sys
@@ -78,6 +113,6 @@ run git commit -m "release: Bar Control $VERSION"
 run git tag -a "$TAG" -m "Bar Control $VERSION"
 run git push origin HEAD
 run git push origin "$TAG"
-run gh release create "$TAG" "$ZIP" --title "Bar Control $VERSION" --notes-file "$NOTES"
+run gh release create "$TAG" "$ZIP" "$DMG" --title "Bar Control $VERSION" --notes-file "$NOTES"
 
 print "完成：https://github.com/cth123456/bar-control/releases/tag/$TAG"

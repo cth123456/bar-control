@@ -6,6 +6,22 @@ final class UniversalControlWatchdogTests: XCTestCase {
         XCTAssertFalse(UniversalControlWatchdog.automaticRecoveryEnabled)
     }
 
+    func testDisconnectedSuccessDoesNotKeepTouchBarSuppressed() {
+        XCTAssertFalse(UniversalControlWatchdog.isSystemOwnsTouchBar(
+            sidecarState: "success",
+            message: "随航已断开"
+        ))
+        XCTAssertTrue(UniversalControlWatchdog.isSystemOwnsTouchBar(
+            sidecarState: "success",
+            message: "随航连接成功"
+        ))
+        XCTAssertTrue(UniversalControlWatchdog.isSystemOwnsTouchBar(
+            sidecarState: "idle",
+            sidecarConnected: true
+        ))
+        XCTAssertFalse(UniversalControlWatchdog.isSystemOwnsTouchBar(sidecarState: "failure"))
+    }
+
     func testClassifiesDiagnosticEvents() {
         XCTAssertEqual(
             UniversalControlWatchdog.event(in: "FocusMove pointer=true keyFocus=false device=4647167F source=7E947D87"),

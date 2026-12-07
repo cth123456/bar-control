@@ -21,13 +21,13 @@ final class PowerAppUsageViewTests: XCTestCase {
         ], ignoreThrottle: true)
         list.layoutSubtreeIfNeeded()
         let labels = list.subviews.compactMap { $0 as? NSTextField }.filter { !$0.isHidden }
-        let names = labels.filter { ["A", "B", "C", "D"].contains($0.stringValue) }.sorted { $0.frame.minY < $1.frame.minY }
+        let names = labels.filter { ["A", "B", "C", "D"].contains($0.stringValue) }.sorted { $0.frame.minX < $1.frame.minX }
         XCTAssertEqual(names.map(\.stringValue), ["B", "C", "A"])
         let icons = list.subviews.compactMap { $0 as? NSImageView }.filter { !$0.isHidden }
         XCTAssertEqual(icons.count, 3)
         for icon in icons { XCTAssertNotNil(icon.image); XCTAssertEqual(icon.frame.width, 16) }
         for name in names {
-            XCTAssertLessThanOrEqual(name.frame.maxX, 278)
+            XCTAssertLessThanOrEqual(name.frame.maxX, 350)
             XCTAssertLessThanOrEqual(name.frame.maxY, list.bounds.height)
         }
         XCTAssertEqual(labels.filter { $0.stringValue.hasPrefix("≈") }.count, 3)
@@ -66,21 +66,28 @@ final class PowerAppUsageViewTests: XCTestCase {
         })
     }
 
-    func testListHeightTracksActualRowsAndCollapsesAfterFiltering() {
+    func testMenuContentHeightStaysStableForZeroToThreeApps() {
         let list = PowerAppUsageView(frame: NSRect(x: 0, y: 0, width: 350, height: 88))
         for count in 0...3 {
             list.update(samples: (0..<count).map { .init(name: "app\($0)", billedWatts: 2) }, ignoreThrottle: true)
-            let expected: CGFloat = count == 0 ? 20 : 20 + CGFloat(count) * 22
-            XCTAssertEqual(list.contentHeight, expected)
+            let expected: CGFloat = 42
+            XCTAssertEqual(list.contentHeight, expected, "Menu row height must not change after the menu opens")
             list.setFrameSize(NSSize(width: 350, height: list.contentHeight))
             list.layoutSubtreeIfNeeded()
             for view in list.subviews where !view.isHidden {
                 XCTAssertGreaterThanOrEqual(view.frame.minY, 0)
                 XCTAssertLessThanOrEqual(view.frame.maxY, expected)
             }
+            let visibleNames = list.subviews.compactMap { $0 as? NSTextField }
+                .filter { !$0.isHidden && $0.stringValue.hasPrefix("app") }
+                .sorted { $0.frame.minX < $1.frame.minX }
+            XCTAssertEqual(visibleNames.count, count)
+            for pair in zip(visibleNames, visibleNames.dropFirst()) {
+                XCTAssertLessThanOrEqual(pair.0.frame.maxX, pair.1.frame.minX)
+            }
         }
         for _ in 0..<6 { list.update(samples: [.init(name: "low", billedWatts: 0.02)], ignoreThrottle: true) }
-        XCTAssertEqual(list.contentHeight, 20, "No reserved rows after high-power samples disappear")
+        XCTAssertEqual(list.contentHeight, 42, "The menu item's allocated height stays stable when rows disappear")
     }
 
     func testBoundaryJitterDoesNotFlicker() {

@@ -108,6 +108,18 @@ final class InterfaceSpecsTests: XCTestCase {
         XCTAssertTrue(verdict.detail.contains("≥45 W"))
     }
 
+    func testTricklePolicyDoesNotBlameCharger() {
+        let verdict = PowerDiagnosis.verdict(
+            specs: .preview,
+            metrics: .previewUnderpowered,
+            policy: .balanced
+        )
+        XCTAssertEqual(verdict.title, "涓流 / 策略性放电")
+        XCTAssertEqual(verdict.severity, .ok)
+        XCTAssertFalse(verdict.detail.contains("建议使用"))
+        XCTAssertTrue(verdict.detail.contains("未判定为充电器瓶颈"))
+    }
+
     func testVerdictBlamesCableWhenCableCannotCarryTheLoad() {
         // A 3 A / 20 V cable tops out at 60 W; drive a 95 W load so the
         // cable — not the charger — is the limiting part.

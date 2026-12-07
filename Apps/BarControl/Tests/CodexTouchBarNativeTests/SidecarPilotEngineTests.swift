@@ -26,4 +26,29 @@ final class SidecarPilotEngineTests: XCTestCase {
             XCTAssertFalse(text.contains("/Applications/随航管家.app"))
         }
     }
+
+    func testMissingSidecarDeviceSkipsPrivateConnectAndReconnectRetries() {
+        XCTAssertEqual(
+            SidecarPilotEngine.methodPlan(deviceDiscovered: false, orderedMethods: SidecarPilotEngine.Method.allCases),
+            [.systemUI]
+        )
+    }
+
+    func testDiscoveredSidecarDeviceKeepsConfiguredMethodOrder() {
+        let order: [SidecarPilotEngine.Method] = [.reconnect, .direct, .systemUI]
+        XCTAssertEqual(
+            SidecarPilotEngine.methodPlan(deviceDiscovered: true, orderedMethods: order),
+            order
+        )
+    }
+
+    func testReconnectOnlyDisconnectsAnActuallyConnectedTarget() {
+        XCTAssertFalse(SidecarPilotEngine.shouldDisconnectBeforeReconnect(targetIsConnected: false))
+        XCTAssertTrue(SidecarPilotEngine.shouldDisconnectBeforeReconnect(targetIsConnected: true))
+    }
+
+    func testSidecarCoreWaitExceedsObservedDeviceTimeoutCallback() {
+        XCTAssertEqual(SidecarPilotEngine.Method.direct.timeout, 20)
+        XCTAssertEqual(SidecarPilotEngine.Method.reconnect.timeout, 20)
+    }
 }

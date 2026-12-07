@@ -50,6 +50,11 @@ enum TouchBarYieldPolicy {
         "com.apple.Console",
         "com.apple.audio.AudioMIDISetup",
         "com.apple.ScreenSharing",
+        // 全屏启动器/浮层：打开期间会临时接管中间区域，模块栏此时是 0 宽。
+        // 不让位的话会被自愈逻辑当成故障，反复重建模态、重绑托盘项。
+        "com.apple.apps.launcher",
+        "com.apple.exposelauncher",
+        "com.apple.Spotlight",
         "com.apple.iWork.Pages",
         "com.apple.iWork.Numbers",
         "com.apple.iWork.Keynote",
@@ -111,8 +116,11 @@ enum TouchBarYieldPolicy {
     /// 一直让位会让模块栏在编辑器里永远看不见。
     static let typingWindow: TimeInterval = 3
 
-    static func shouldYieldForTextFocus(isEditing: Bool, isTyping: Bool) -> Bool {
-        isEditing && isTyping
+    static func shouldYieldForTextFocus(isEditing: Bool?, isTyping: Bool) -> Bool {
+        // Only an explicitly readable text control yields. A global keydown is not
+        // proof of a text field: it also fires while clicking Touch Bar / menu items,
+        // which previously hid Bar Control and its Control Strip entry.
+        isEditing == true && isTyping
     }
 
     /// 最近 3 秒内是否有按键（系统级空闲时间，不需要额外权限）。
@@ -232,8 +240,8 @@ enum TouchBarYieldPolicy {
     }
 
     /// 前台应用的焦点是否在可编辑文本控件上。仅读取，不修改任何 App。
-    static func focusedElementIsTextInput(pid: pid_t) -> Bool {
-        guard accessibilityTrusted else { return false }
+    static func focusedElementIsTextInput(pid: pid_t) -> Bool? {
+        guard accessibilityTrusted else { return nil }
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, 0.2)
         var focusedValue: CFTypeRef?
@@ -244,10 +252,10 @@ enum TouchBarYieldPolicy {
         ) == .success,
         let focusedValue,
         CFGetTypeID(focusedValue) == AXUIElementGetTypeID()
-        else { return false }
+        else { return nil }
         let element = focusedValue as! AXUIElement
         AXUIElementSetMessagingTimeout(element, 0.2)
-        guard let role = stringAttribute(element, kAXRoleAttribute) else { return false }
+        guard let role = stringAttribute(element, kAXRoleAttribute) else { return nil }
         switch role {
         case "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField":
             return true

@@ -8,6 +8,10 @@ final class ServiceMonitorActionRouter: NSObject {
 
     private var actions: [String: ServiceMonitor.Service] = [:]
 
+    func reset() {
+        actions.removeAll(keepingCapacity: true)
+    }
+
     func register(id: String, service: ServiceMonitor.Service) {
         actions[id] = service
     }
@@ -36,11 +40,17 @@ final class ServiceMonitorActionRouter: NSObject {
             alert.runModal()
             return
         }
-        if url.hasDirectoryPath {
+        if Self.isDirectoryURL(url) {
             NSWorkspace.shared.open(url)
         } else {
             NSWorkspace.shared.activateFileViewerSelecting([url])
         }
+    }
+
+    static func isDirectoryURL(_ url: URL, fileManager: FileManager = .default) -> Bool {
+        var isDirectory: ObjCBool = false
+        return fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory)
+            && isDirectory.boolValue
     }
 
     private func resolve(path: String) -> URL {

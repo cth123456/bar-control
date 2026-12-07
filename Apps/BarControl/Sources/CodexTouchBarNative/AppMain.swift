@@ -589,10 +589,10 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     private var settingsPane: SettingsPane = .category
     /// 默认展开硬件与让位列表，避免每个入口都要多点一次。
     private var settingsInlineExpanded: Set<String> = ["interface", "yieldApps"]
-    private weak var balancedLowerSlider: NSSlider?
-    private weak var balancedLowerLabel: NSTextField?
-    private weak var balancedUpperSlider: NSSlider?
-    private weak var balancedUpperLabel: NSTextField?
+    private weak var balancedRangeSlider: ChargingRangeSlider?
+    private weak var systemChargeLimitSlider: NSSlider?
+    private var customHelperInstallTask: Task<Void, Never>?
+    private var customRangeBeforeHelperPrompt: (lower: Int, upper: Int)?
     private var menuModuleRows: [MainComponent: WindowActionRow] = [:]
     /// 实测的 item 起始偏移（随关闭钮显隐而变化），持久化——呈现时即用正确值，
     /// 避免 0.8s 后空槽宽度重算导致模块二次位移（重新唤出时的"卡一下才到位"）。
@@ -712,6 +712,10 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     private var lastLoggedStatus = ""
     private var lastLoggedMetrics = ""
     private var sidecarStatus = SidecarStatus.idle
+    private var sidecarTogglePreparing = false
+    private var sidecarSessionConnected = false
+    private var sidecarSessionChecked = false
+    private var sidecarShouldRestoreMainBar = false
     /// 连续读不到随航设备的次数：建连瞬间列表会短暂为空，不能立刻判成断开。
     private var sidecarFrame = 0
     private var sidecarTransientShownAt: Date?
@@ -737,6 +741,15 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     }
 
     func start() {
+        BuiltinDisplayController.shared.onStateChange = { [weak self] in
+            guard let self else { return }
+            self.settingsRows["builtinDisplay"]?.setSwitchState(
+                on: BuiltinDisplayController.shared.isBuiltinDisabled,
+                animated: true
+            )
+            self.refreshSettingsWindow()
+        }
+        BuiltinDisplayController.shared.start()
         // 后台预热跑猫等所有动画帧图，避免主线程首次读盘拖慢呈现。
         PowerRunnerButton.warmFramesInBackground()
         // 启动时可能已处于锁屏状态（收不到锁定瞬间的通知），主动检测一次。
@@ -897,7 +910,15 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
                 }
             }
         }
-        wakeObserverTokens = [screensWake, systemWake]
+        let systemSleep = workspaceCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { _ in
+            // Never leave wall power cut or a private low MCL while the app
+            // cannot monitor battery safety. Wake handling reapplies custom mode.
+            MainActor.assumeIsolated {
+                ChargingLimitController.shared.restoreSystemSettingSynchronously(reason: "sleep")
+                AdapterDischargeController.shared.restoreSynchronously()
+            }
+        }
+        wakeObserverTokens = [screensWake, systemWake, systemSleep]
         // 锁屏/解锁监听：锁屏时系统接管触控栏，解锁后需要重新呈现才能交还。
         let distributed = DistributedNotificationCenter.default()
         let lockedToken = distributed.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
@@ -948,6 +969,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     }
 
     func stop() {
+        BuiltinDisplayController.shared.stopAndRestore()
         refreshTimer?.invalidate()
         refreshTimer = nil
         clipboardHistory.stop()
@@ -2879,14 +2901,18 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             section.onEcoTap = { [weak self] in self?.toggleSystemLowPowerMode() }
             section.onLimitStep = { [weak self] delta in
                 guard let self else { return }
-                let next = min(100, max(80, PowerFlowPolicyStore.maximumChargePercent + delta))
-                guard next != PowerFlowPolicyStore.maximumChargePercent else { return }
+                let minimum = PowerFlowPolicyStore.chargeControlMode == .custom
+                    ? max(51, PowerFlowPolicyStore.balancedLowerPercent + 1) : 80
+                let next = min(100, max(minimum, PowerFlowPolicyStore.activeChargeLimit + delta))
+                guard next != PowerFlowPolicyStore.activeChargeLimit else { return }
                 self.setMaximumChargePercent(next)
             }
             section.controls.onStep = { [weak self] delta in
                 guard let self else { return }
-                let next = min(100, max(80, PowerFlowPolicyStore.maximumChargePercent + delta))
-                guard next != PowerFlowPolicyStore.maximumChargePercent else { return }
+                let minimum = PowerFlowPolicyStore.chargeControlMode == .custom
+                    ? max(51, PowerFlowPolicyStore.balancedLowerPercent + 1) : 80
+                let next = min(100, max(minimum, PowerFlowPolicyStore.activeChargeLimit + delta))
+                guard next != PowerFlowPolicyStore.activeChargeLimit else { return }
                 self.setMaximumChargePercent(next)
             }
             powerMenuControls = section.controls
@@ -2991,9 +3017,16 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
 
     private func refreshPowerMenuControls() {
         let controller = ChargingLimitController.shared
+        if PowerFlowPolicyStore.chargeControlMode == .followSystem {
+            let limit = PowerFlowPolicyStore.maximumChargePercent
+            systemChargeLimitSlider?.integerValue = limit
+            settingsRows["systemLimit"]?.setValueText("\(limit)%", symbol: nil, animated: false)
+        }
         powerMenuControls?.update(lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
                                   busy: isChangingLowPowerMode,
-                                  maximum: PowerFlowPolicyStore.maximumChargePercent,
+                                  maximum: PowerFlowPolicyStore.activeChargeLimit,
+                                  minimum: PowerFlowPolicyStore.chargeControlMode == .custom
+                                    ? max(51, PowerFlowPolicyStore.balancedLowerPercent + 1) : 80,
                                   effective: controller.snapshot.isEnabled ? controller.snapshot.limitPercent : 100,
                                   supported: controller.snapshot.isSupported)
     }
@@ -3023,18 +3056,31 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     /// Runs after the status menu closes: a nested pop-up during menu tracking
     /// is ignored by AppKit.
     private func setMaximumChargePercent(_ percent: Int) {
-        let previous = PowerFlowPolicyStore.maximumChargePercent
-        PowerFlowPolicyStore.maximumChargePercent = percent
         let controller = ChargingLimitController.shared
-        controller.update(policy: PowerFlowPolicyStore.current, metrics: systemMetrics, userInitiated: true)
-        if let error = controller.lastError {
+        let previous = PowerFlowPolicyStore.activeChargeLimit
+        if PowerFlowPolicyStore.chargeControlMode == .custom {
+            PowerFlowPolicyStore.balancedUpperPercent = max(
+                PowerFlowPolicyStore.balancedLowerPercent + 1,
+                min(100, max(51, percent))
+            )
+            refreshBalancedRow()
+        } else if !controller.setSystemLimit(percent) {
             PowerFlowPolicyStore.maximumChargePercent = previous
+        }
+        if let error = controller.lastError {
+            if PowerFlowPolicyStore.chargeControlMode == .custom {
+                PowerFlowPolicyStore.balancedUpperPercent = previous
+                refreshBalancedRow()
+            } else {
+                PowerFlowPolicyStore.maximumChargePercent = previous
+            }
             statusItem.menu?.cancelTracking()
             let alert = NSAlert()
-            alert.messageText = "充电上限未更改"
+            alert.messageText = "充电设置未更改"
             alert.informativeText = error
             alert.runModal()
         }
+        systemChargeLimitSlider?.integerValue = PowerFlowPolicyStore.maximumChargePercent
         refreshPowerMenuControls()
     }
 
@@ -3878,6 +3924,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
 
     private func openSettingsWindow() {
         statusItem.menu?.cancelTracking()
+        ChargingLimitController.shared.refreshSnapshot()
         MenuDetailWindowController.shared.show(
             id: "settings",
             title: "Touch Bar 设置",
@@ -4361,16 +4408,10 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     }
 
     @objc private func disconnectSidecarFromSettings() {
+        guard sidecarStatus.state != "connecting", !SidecarPilotEngine.isPipelineRunning else { return }
         persistSidecarTargetField()
-        sidecarStatus = SidecarStatus(state: "connecting", message: "正在断开 iPad", detail: "准备")
-        refreshSettingsWindow()
-        Task { @MainActor in
-            let result = await SidecarPilotEngine.disconnect { message, detail in
-                self.sidecarStatus = SidecarStatus(state: "connecting", message: message, detail: detail)
-                self.refreshSettingsWindow()
-            }
-            self.applySidecarEngineResult(result)
-        }
+        beginSidecarConnectingLocally(message: "正在切换回通用控制")
+        runSidecarDisconnect()
     }
 
     @objc private func rescanSidecarDevicesInSettings() {
@@ -4736,25 +4777,94 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             let toggle: Bool
             let on: Bool
         }
+        let customChargeMode = PowerFlowPolicyStore.chargeControlMode == .custom
+        var powerRows = [
+            RowSpec(id: "deviceAutoReturn", title: "低电量自动切换策略",
+                    subtitle: "谁的电量最低就优先保谁；都低于阈值时优先保本机",
+                    action: #selector(self.toggleDeviceAutoReturnRow(_:)),
+                    symbol: "arrow.uturn.backward.circle.fill",
+                    symbolOff: "arrow.uturn.backward.circle",
+                    value: nil,
+                    toggle: true, on: PowerFlowPolicyStore.autoReturnEnabled),
+            RowSpec(id: "macLowThreshold", title: "本机低电量阈值",
+                    subtitle: "低于该比例切到「优先充电」",
+                    action: #selector(self.showLowBatteryThresholdMenu(_:)),
+                    symbol: "laptopcomputer",
+                    symbolOff: nil,
+                    value: "\(PowerFlowPolicyStore.macLowPercent)%",
+                    toggle: false, on: false),
+            RowSpec(id: "deviceLowThreshold", title: "外接设备低电量阈值",
+                    subtitle: "低于该比例切到「优先放电」给设备补电",
+                    action: #selector(self.showLowBatteryThresholdMenu(_:)),
+                    symbol: "ipad",
+                    symbolOff: nil,
+                    value: "\(PowerFlowPolicyStore.deviceLowPercent)%",
+                    toggle: false, on: false),
+            RowSpec(id: "chargeControlMode", title: "自定义充电区间",
+                    subtitle: customChargeMode
+                        ? "单独设置 50–100% 区间；系统优化充电可能干扰此模式"
+                        : "开启后接管系统上限；关闭时跟随 macOS 电池设置",
+                    action: #selector(self.toggleChargeControlMode(_:)),
+                    symbol: "slider.horizontal.3",
+                    symbolOff: "slider.horizontal.3",
+                    value: nil,
+                    toggle: true, on: customChargeMode),
+        ]
+        if customChargeMode {
+            powerRows.append(RowSpec(id: "balanced", title: "自定义涓流区间",
+                                     subtitle: "到上限后放电，降到下限再充；50–79% 需辅助组件",
+                                     action: #selector(self.noopBalancedRow),
+                                     symbol: "battery.50percent",
+                                     symbolOff: nil,
+                                     value: "\(PowerFlowPolicyStore.balancedLowerPercent)–\(PowerFlowPolicyStore.balancedUpperPercent)%",
+                                     toggle: false, on: false))
+        } else {
+            powerRows.append(RowSpec(id: "systemLimit", title: "系统充电上限",
+                                     subtitle: "80–100%，与 macOS 系统设置使用同一上限",
+                                     action: #selector(self.noopBalancedRow),
+                                     symbol: "battery.100percent",
+                                     symbolOff: nil,
+                                     value: "\(PowerFlowPolicyStore.maximumChargePercent)%",
+                                     toggle: false, on: false))
+        }
+        var displayLayoutRows = [
+            RowSpec(id: "visible", title: "显示 / 收起模块栏",
+                    subtitle: "立即显示或撤下模块栏，不影响常驻设置",
+                    action: #selector(self.toggleMainBarVisibility),
+                    symbol: "rectangle.on.rectangle",
+                    symbolOff: "rectangle.on.rectangle.slash",
+                    value: self.mainBarShown ? "已显示" : "已收起",
+                    toggle: false, on: self.mainBarShown),
+            RowSpec(id: "builtinDisplay", title: "关闭 MacBook 内建屏幕",
+                    subtitle: BuiltinDisplayController.shared.settingsSubtitle,
+                    action: #selector(self.toggleBuiltinDisplay(_:)),
+                    symbol: "laptopcomputer",
+                    symbolOff: "laptopcomputer.slash",
+                    value: nil,
+                    toggle: true, on: BuiltinDisplayController.shared.isBuiltinDisabled),
+            RowSpec(id: "manualHideDuration", title: "手动收起后保持隐藏",
+                    subtitle: "期间不会自动弹出；到期后恢复常驻显示",
+                    action: #selector(self.showManualHideDurationMenu(_:)),
+                    symbol: "clock.badge.checkmark",
+                    symbolOff: nil,
+                    value: ManualHideWindow(minutes: self.manualHideDurationMinutes, startedAt: Date()).label,
+                    toggle: false, on: false),
+        ]
+        if BuiltinDisplayController.shared.verificationPending {
+            displayLayoutRows.append(RowSpec(
+                id: "builtinDisplayConfirm",
+                title: "确认外屏正常，保持外接屏为主",
+                subtitle: "首次验证剩余 20 秒；不确认会自动恢复内屏",
+                action: #selector(self.confirmBuiltinDisplayVerification),
+                symbol: "checkmark.circle.fill",
+                symbolOff: nil,
+                value: nil,
+                toggle: false,
+                on: false
+            ))
+        }
         let groups: [(String, String, String, [RowSpec])] = [
-            ("显示与布局", "rectangle.3.group", "rectangle.on.rectangle", [
-                RowSpec(id: "visible", title: "显示 / 收起模块栏",
-                        subtitle: "立即显示或撤下模块栏，不影响常驻设置",
-                        action: #selector(self.toggleMainBarVisibility),
-                        symbol: "rectangle.on.rectangle",
-                        symbolOff: "rectangle.on.rectangle.slash",
-                        value: self.mainBarShown ? "已显示" : "已收起",
-                        toggle: false, on: self.mainBarShown),
-                RowSpec(id: "manualHideDuration", title: "手动收起后保持隐藏",
-                        subtitle: "期间不会自动弹出；到期后恢复常驻显示",
-                        action: #selector(self.showManualHideDurationMenu(_:)),
-                        symbol: "clock.badge.checkmark",
-                        symbolOff: nil,
-                        value: ManualHideWindow(
-                            minutes: self.manualHideDurationMinutes,
-                            startedAt: Date()
-                        ).label,
-                        toggle: false, on: false),
+            ("显示与布局", "rectangle.3.group", "rectangle.on.rectangle", displayLayoutRows + [
                 RowSpec(id: "persistent", title: "在触控栏常驻显示模块",
                         subtitle: "启动、唤醒后自动恢复模块栏",
                         action: #selector(self.togglePersistentModules),
@@ -4777,36 +4887,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
                         value: nil,
                         toggle: false, on: false),
             ]),
-            ("电源", "battery.50percent", "battery.50percent", [
-                RowSpec(id: "deviceAutoReturn", title: "低电量自动切换策略",
-                        subtitle: "谁的电量最低就优先保谁；都低于阈值时优先保本机",
-                        action: #selector(self.toggleDeviceAutoReturnRow(_:)),
-                        symbol: "arrow.uturn.backward.circle.fill",
-                        symbolOff: "arrow.uturn.backward.circle",
-                        value: nil,
-                        toggle: true, on: PowerFlowPolicyStore.autoReturnEnabled),
-                RowSpec(id: "macLowThreshold", title: "本机低电量阈值",
-                        subtitle: "低于该比例切到「优先充电」",
-                        action: #selector(self.showLowBatteryThresholdMenu(_:)),
-                        symbol: "laptopcomputer",
-                        symbolOff: nil,
-                        value: "\(PowerFlowPolicyStore.macLowPercent)%",
-                        toggle: false, on: false),
-                RowSpec(id: "deviceLowThreshold", title: "外接设备低电量阈值",
-                        subtitle: "低于该比例切到「优先放电」给设备补电",
-                        action: #selector(self.showLowBatteryThresholdMenu(_:)),
-                        symbol: "ipad",
-                        symbolOff: nil,
-                        value: "\(PowerFlowPolicyStore.deviceLowPercent)%",
-                        toggle: false, on: false),
-                RowSpec(id: "balanced", title: "负载均衡区间",
-                        subtitle: "充到上限停充，掉到下限再充",
-                        action: #selector(self.noopBalancedRow),
-                        symbol: "battery.50percent",
-                        symbolOff: nil,
-                        value: "\(PowerFlowPolicyStore.balancedLowerPercent)–\(PowerFlowPolicyStore.balancedUpperPercent)%",
-                        toggle: false, on: false),
-            ]),
+            ("电源", "battery.50percent", "battery.50percent", powerRows),
             ("Touch Bar 让位", "rectangle.on.rectangle.slash", "rectangle.on.rectangle.slash", [
                 RowSpec(id: "textFocusYield", title: "输入框聚焦时让位",
                         subtitle: self.textFocusYieldSubtitle,
@@ -4970,7 +5051,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         } else {
         let inlineIDs: Set<String> = ["menuModules", "yieldApps", "interface"]
         for spec in group.3 {
-            let rowHeight: CGFloat = spec.id == "balanced" ? 78 : 50
+            let rowHeight: CGFloat = spec.id == "balanced" ? 98 : (spec.id == "systemLimit" ? 82 : 50)
             let isInline = inlineIDs.contains(spec.id)
             let expanded = settingsInlineExpanded.contains(spec.id)
             let action = isInline
@@ -5003,49 +5084,28 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
                 row.identifier = NSUserInterfaceItemIdentifier(spec.id)
             }
             if spec.id == "balanced" {
-                let lowerField = NSTextField(labelWithString: "下限")
-                lowerField.font = .systemFont(ofSize: 10)
-                lowerField.textColor = .secondaryLabelColor
-                lowerField.frame = NSRect(x: contentWidth - 330, y: 44, width: 26, height: 14)
-                row.addSubview(lowerField)
-                let lowerSlider = NSSlider(
-                    value: Double(PowerFlowPolicyStore.balancedLowerPercent),
-                    minValue: 80, maxValue: Double(PowerFlowPolicyStore.balancedUpperPercent - 1),
-                    target: self, action: #selector(changeBalancedLower(_:))
+                let rangeSlider = ChargingRangeSlider(
+                    lower: PowerFlowPolicyStore.balancedLowerPercent,
+                    upper: PowerFlowPolicyStore.balancedUpperPercent,
+                    target: self,
+                    action: #selector(changeBalancedRange(_:))
                 )
-                lowerSlider.frame = NSRect(x: contentWidth - 300, y: 41, width: 120, height: 18)
-                lowerSlider.controlSize = .small
-                row.addSubview(lowerSlider)
-                let lowerValue = NSTextField(labelWithString: "\(PowerFlowPolicyStore.balancedLowerPercent)%")
-                lowerValue.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
-                lowerValue.textColor = .secondaryLabelColor
-                lowerValue.frame = NSRect(x: contentWidth - 172, y: 44, width: 40, height: 14)
-                row.addSubview(lowerValue)
-                balancedLowerSlider = lowerSlider
-                balancedLowerLabel = lowerValue
-
-                let upperField = NSTextField(labelWithString: "上限")
-                upperField.font = .systemFont(ofSize: 10)
-                upperField.textColor = .secondaryLabelColor
-                upperField.frame = NSRect(x: contentWidth - 330, y: 16, width: 26, height: 14)
-                row.addSubview(upperField)
-                let upperSlider = NSSlider(
-                    value: Double(PowerFlowPolicyStore.balancedUpperPercent),
-                    minValue: Double(PowerFlowPolicyStore.balancedLowerPercent + 1), maxValue: 90,
-                    target: self, action: #selector(changeBalancedUpper(_:))
+                rangeSlider.frame = NSRect(x: 66, y: 60, width: max(160, contentWidth - 92), height: 34)
+                rangeSlider.autoresizingMask = [.width]
+                row.addSubview(rangeSlider)
+                balancedRangeSlider = rangeSlider
+            }
+            if spec.id == "systemLimit" {
+                let slider = NSSlider(
+                    value: Double(PowerFlowPolicyStore.maximumChargePercent),
+                    minValue: 80, maxValue: 100,
+                    target: self, action: #selector(changeSystemChargeLimit(_:))
                 )
-                upperSlider.frame = NSRect(x: contentWidth - 300, y: 13, width: 120, height: 18)
-                upperSlider.controlSize = .small
-                row.addSubview(upperSlider)
-                let upperValue = NSTextField(labelWithString: "\(PowerFlowPolicyStore.balancedUpperPercent)%")
-                upperValue.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
-                upperValue.textColor = .secondaryLabelColor
-                upperValue.frame = NSRect(x: contentWidth - 172, y: 16, width: 40, height: 14)
-                row.addSubview(upperValue)
-                balancedUpperSlider = upperSlider
-                balancedUpperLabel = upperValue
-                row.setValueText("\(PowerFlowPolicyStore.balancedLowerPercent)–\(PowerFlowPolicyStore.balancedUpperPercent)%",
-                                 symbol: "battery.50percent", animated: false)
+                slider.frame = NSRect(x: 66, y: 53, width: max(160, contentWidth - 104), height: 18)
+                slider.controlSize = .small
+                slider.autoresizingMask = [.width]
+                row.addSubview(slider)
+                systemChargeLimitSlider = slider
             }
             pane.addSubview(row)
             y += rowHeight + 8
@@ -5116,34 +5176,129 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         AppLog.write("hide system battery=\(next)")
     }
 
+    @objc private func toggleBuiltinDisplay(_ row: WindowActionRow) {
+        let controller = BuiltinDisplayController.shared
+        let shouldDisable = !controller.isBuiltinDisabled
+
+        if shouldDisable {
+            guard controller.isAPIAvailable else {
+                let alert = NSAlert()
+                alert.messageText = "此 macOS 不支持关闭内建屏幕"
+                alert.informativeText = controller.settingsSubtitle
+                alert.addButton(withTitle: "好")
+                alert.runModal()
+                return
+            }
+            guard controller.canDisableBuiltin else {
+                let alert = NSAlert()
+                alert.messageText = "暂时不能关闭内建屏幕"
+                alert.informativeText = controller.settingsSubtitle
+                alert.addButton(withTitle: "好")
+                alert.runModal()
+                row.setSwitchState(on: controller.isBuiltinDisabled, animated: true)
+                return
+            }
+        }
+
+        Task { @MainActor [weak self, weak row] in
+            let outcome = await controller.setBuiltinDisabled(shouldDisable)
+            row?.setSwitchState(on: controller.isBuiltinDisabled, animated: true)
+            self?.refreshSettingsWindow()
+            guard !outcome.success else { return }
+            let alert = NSAlert()
+            alert.messageText = shouldDisable ? "没有关闭内建屏幕" : "内建屏幕恢复失败"
+            alert.informativeText = outcome.message
+            alert.addButton(withTitle: "好")
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
+    }
+
+    @objc private func confirmBuiltinDisplayVerification() {
+        guard BuiltinDisplayController.shared.confirmFirstUse() else {
+            let alert = NSAlert()
+            alert.messageText = "暂时不能确认"
+            alert.informativeText = "请确认内屏已关闭，而且外接屏画面正常、仍是主屏。"
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+            return
+        }
+        refreshSettingsWindow()
+    }
+
     @objc private func noopBalancedRow() {}
 
-    @objc private func changeBalancedLower(_ sender: NSSlider) {
-        PowerFlowPolicyStore.balancedLowerPercent = Int(sender.doubleValue.rounded())
-        refreshBalancedRow()
-        AppLog.write("balanced lower=\(PowerFlowPolicyStore.balancedLowerPercent)")
+    @objc private func toggleChargeControlMode(_ sender: WindowActionRow) {
+        let next: PowerFlowPolicyStore.ChargeControlMode = PowerFlowPolicyStore.chargeControlMode == .custom
+            ? .followSystem : .custom
+        Task { [weak self] in
+            guard let self else { return }
+            let ok = await ChargingLimitController.shared.setChargeControlMode(next, metrics: self.systemMetrics)
+            self.refreshSettingsWindow()
+            self.refreshPowerMenuControls()
+            if !ok {
+                let alert = NSAlert()
+                alert.messageText = "充电模式未切换"
+                alert.informativeText = ChargingLimitController.shared.lastError ?? "无法切换充电模式"
+                alert.runModal()
+            }
+        }
     }
 
-    @objc private func changeBalancedUpper(_ sender: NSSlider) {
-        PowerFlowPolicyStore.balancedUpperPercent = Int(sender.doubleValue.rounded())
-        refreshBalancedRow()
-        AppLog.write("balanced upper=\(PowerFlowPolicyStore.balancedUpperPercent)")
+    @objc private func changeSystemChargeLimit(_ sender: NSSlider) {
+        setMaximumChargePercent(sender.integerValue)
     }
 
-    /// 两个滑块互相约束（下限 < 上限），并同步文案与实际策略。
-    private func refreshBalancedRow() {
+    @objc private func changeBalancedRange(_ sender: ChargingRangeSlider) {
+        let previous = (PowerFlowPolicyStore.balancedLowerPercent, PowerFlowPolicyStore.balancedUpperPercent)
+        PowerFlowPolicyStore.balancedLowerPercent = sender.lowerValue
+        PowerFlowPolicyStore.balancedUpperPercent = sender.upperValue
+        refreshBalancedRow(applyPolicy: false)
+        AppLog.write("balanced range lower=\(PowerFlowPolicyStore.balancedLowerPercent) upper=\(PowerFlowPolicyStore.balancedUpperPercent)")
+
+        guard sender.lowerValue < 80 else {
+            customHelperInstallTask?.cancel()
+            customHelperInstallTask = nil
+            customRangeBeforeHelperPrompt = nil
+            refreshBalancedRow()
+            return
+        }
+        if customHelperInstallTask == nil {
+            customRangeBeforeHelperPrompt = previous
+        }
+        customHelperInstallTask?.cancel()
+        customHelperInstallTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(650)) } catch { return }
+            guard let self else { return }
+            let ready = await AdapterDischargeController.shared.ensureCustomChargeHelper()
+            guard !Task.isCancelled else { return }
+            if ready {
+                self.refreshBalancedRow()
+                self.customRangeBeforeHelperPrompt = nil
+            } else {
+                let restore = self.customRangeBeforeHelperPrompt ?? previous
+                PowerFlowPolicyStore.balancedLowerPercent = restore.lower
+                PowerFlowPolicyStore.balancedUpperPercent = restore.upper
+                self.refreshBalancedRow(applyPolicy: false)
+                let alert = NSAlert()
+                alert.messageText = "未启用 80% 以下控制"
+                alert.informativeText = "自定义区间已恢复到 \(restore.lower)–\(restore.upper)%。安装辅助组件后，50–79% 才能实际生效。"
+                alert.runModal()
+                self.customRangeBeforeHelperPrompt = nil
+            }
+            self.customHelperInstallTask = nil
+        }
+    }
+
+    /// 更新双端区间滑块和文案，且在自定义模式下同步实际策略。
+    private func refreshBalancedRow(applyPolicy: Bool = true) {
         let lower = PowerFlowPolicyStore.balancedLowerPercent
         let upper = PowerFlowPolicyStore.balancedUpperPercent
-        balancedLowerSlider?.maxValue = Double(upper - 1)
-        balancedLowerSlider?.doubleValue = Double(lower)
-        balancedUpperSlider?.minValue = Double(lower + 1)
-        balancedUpperSlider?.doubleValue = Double(upper)
-        balancedLowerLabel?.stringValue = "\(lower)%"
-        balancedUpperLabel?.stringValue = "\(upper)%"
+        balancedRangeSlider?.setValues(lower: lower, upper: upper)
         settingsRows["balanced"]?.setValueText("\(lower)–\(upper)%",
                                                symbol: "battery.50percent", animated: false)
-        if PowerFlowPolicyStore.current == .balanced {
-            ChargingLimitController.shared.update(policy: .balanced, metrics: systemMetrics, userInitiated: true)
+        if applyPolicy, PowerFlowPolicyStore.chargeControlMode == .custom {
+            ChargingLimitController.shared.update(policy: PowerFlowPolicyStore.current, metrics: systemMetrics, userInitiated: true)
         }
     }
 
@@ -5599,7 +5754,39 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     private func handlePowerPolicySelection(_ policy: PowerFlowPolicy) {
         let adapter = AdapterDischargeController.shared
         let metrics = systemMetrics
+        if PowerFlowPolicyStore.chargeControlMode == .custom {
+            adapter.handlePolicySelection(policy, metrics: metrics)
+            guard policy == .discharging, (metrics.batteryPercent ?? 100) < 80 else {
+                refreshAfterPowerPolicyChange()
+                return
+            }
+            // A low Mac battery needs the custom CHIE helper to stop charging
+            // below the native 80% floor while still powering attached devices.
+            statusItem.menu?.cancelTracking()
+            Task { [weak self] in
+                guard let self else { return }
+                guard await adapter.ensureCustomChargeHelper() else {
+                    PowerFlowPolicyStore.current = .balanced
+                    self.powerFlowView?.syncPolicySelection(.balanced)
+                    self.refreshAfterPowerPolicyChange()
+                    self.showPowerPolicyNotice(
+                        "优先放电未启用",
+                        message: adapter.lastError ?? "未安装低于 80% 所需的辅助组件，已恢复负载均衡。"
+                    )
+                    return
+                }
+                self.refreshAfterPowerPolicyChange()
+            }
+            return
+        }
         guard policy == .discharging else {
+            adapter.handlePolicySelection(policy, metrics: metrics)
+            refreshAfterPowerPolicyChange()
+            return
+        }
+        if (metrics.batteryPercent ?? 0) >= 80 {
+            // The native MCL can hold at the current charge above 80%; keep
+            // macOS's selected system limit cached for the return transition.
             adapter.handlePolicySelection(policy, metrics: metrics)
             refreshAfterPowerPolicyChange()
             return
@@ -5611,9 +5798,9 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             adapter.handlePolicySelection(policy, metrics: metrics)
             refreshAfterPowerPolicyChange()
             showPowerPolicyNotice(
-                "暂不切断充电器",
-                message: metrics.batteryPercent.map { "本机电量 \($0)%，优先放电在本机低于 20% 时会自动停用。" }
-                    ?? "暂时读不到本机电量。为保护 Mac 电池，在电量恢复可读且达到 20% 前不会切断充电器。"
+                "低于 80% 的优先放电需要辅助组件",
+                message: metrics.batteryPercent.map { "本机电量 \($0)%。系统原生充电上限最低为 80%；切换为自定义模式后可安装辅助组件，在低于 80% 时暂用 Mac 电池供电。" }
+                    ?? "暂时读不到本机电量。为保护 Mac 电池，当前没有切断外接电源。"
             )
             return
         }
@@ -5725,8 +5912,9 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             ChargingLimitController.shared.update(
                 policy: PowerFlowPolicyStore.current,
                 metrics: next,
-                userInitiated: PowerFlowPolicyStore.autoReturnEnabled
+                userInitiated: false
             )
+            self.refreshPowerMenuControls()
             self.powerFlowView?.metrics = next
             let metricsKey = systemMonitorToolTip
             if lastLoggedMetrics.isEmpty {
@@ -5817,7 +6005,25 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     private func refreshSidecarStatus() {
         SidecarConnectionMonitor.refreshIfNeeded { [weak self] in
             guard let self else { return }
+            let devices = SidecarConnectionMonitor.connectedDevices
+            AppLog.write("sidecar connection snapshot count=\(devices?.count.description ?? "unknown")")
             self.updateMenuSummary(for: .sidecar)
+            let wasChecked = self.sidecarSessionChecked
+            let wasConnected = self.sidecarSessionConnected
+            self.sidecarSessionChecked = true
+            if !SidecarPilotEngine.isPipelineRunning, !self.sidecarTogglePreparing {
+                self.sidecarSessionConnected = devices?.isEmpty == false
+            }
+            if wasConnected != self.sidecarSessionConnected {
+                if self.sidecarSessionConnected {
+                    self.applyYieldState(true)
+                } else {
+                    self.applyYieldState(false)
+                }
+            }
+            if !wasChecked, !self.sidecarSessionConnected {
+                self.autoShowMain()
+            }
         }
         // 主模块只反映一次操作的短暂状态；连接与否在菜单摘要/详情窗口中展示。
         // 不根据“系统检测到 iPad”改写为 success，否则动画结束后无法回到默认双向态。
@@ -5878,13 +6084,13 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     }
 
     private var sidecarTitle: String {
-        let suffix = sidecarStatus.detail.isEmpty ? "" : "  \(sidecarStatus.detail)"
         switch sidecarStatus.state {
         case "connecting":
             let frames = ["◐", "◓", "◑", "◒"]
-            return "\(frames[sidecarFrame % frames.count]) \(sidecarStatus.message)\(suffix)"
-        case "success": return "✓ \(sidecarStatus.message)\(suffix)"
-        case "failure": return "✕ \(sidecarStatus.message)\(suffix)"
+            return "\(frames[sidecarFrame % frames.count]) 切换中"
+        case "success":
+            return sidecarStatus.message.contains("已断开") ? "✓ 通用控制" : "✓ 随航已连接"
+        case "failure": return "✕ 切换失败"
         default:
             if let override = effectiveTitle(for: .sidecar) { return override }
             return "随航 ⇄ 通用控制"
@@ -5915,13 +6121,10 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         }
         setVisibleTitle(sidecarButton, text: title)
         sidecarButton.layer?.backgroundColor = sidecarColor.cgColor
-        updateMainModuleWidths()
     }
 
     private var sidecarWidth: CGFloat {
-        let configured = displayedModuleWidth(for: .sidecar)
-        guard sidecarStatus.state != "idle" else { return configured }
-        return max(configured, 184, pillWidth(title: sidecarTitle, button: sidecarButton, min: 72, max: 300))
+        displayedModuleWidth(for: .sidecar)
     }
 
     private var aiCodingWidth: CGFloat {
@@ -6355,9 +6558,9 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     private func noteTouchBarInteraction() {
         guard Date().timeIntervalSince(lastTouchBarInteractionAt) >= 0.2 else { return }
         lastTouchBarInteractionAt = Date()
-        // Let the first Touch Bar animation frame render before private
-        // DFR/CoreBrightness/IORegistry calls can synchronously wait on hardware.
-        scheduleTouchBarBrightnessRefresh(after: 0.15)
+        // Let the modal transition finish before private brightness calls can
+        // synchronously wait on DFR/CoreBrightness hardware.
+        scheduleTouchBarBrightnessRefresh(after: 0.65)
     }
 
     private func scheduleTouchBarBrightnessRefresh(after delay: TimeInterval) {
@@ -6660,7 +6863,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         guard yieldDismissed else { return }
         yieldDismissed = false
         guard !userHiddenMainBar,
-              !UniversalControlWatchdog.isSystemOwnsTouchBar(sidecarState: sidecarStatus.state),
+              !systemOwnsTouchBar,
               Date() >= mainBarHiddenUntil else { return }
         AppLog.write("bar restored after yield")
         presentMainBar()
@@ -6698,7 +6901,12 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     }
 
     private var systemOwnsTouchBar: Bool {
-        UniversalControlWatchdog.isSystemOwnsTouchBar(sidecarState: sidecarStatus.state)
+        guard sidecarSessionChecked else { return true }
+        return UniversalControlWatchdog.isSystemOwnsTouchBar(
+            sidecarState: sidecarStatus.state,
+            message: sidecarStatus.message,
+            sidecarConnected: sidecarSessionConnected
+        )
     }
 
     /// 当前呈现的那一层自己的窗口；详情层不能用主层容器判断。
@@ -6750,7 +6958,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         // 把 Safari 等应用的触控栏内容盖掉。用户点入口图标仍能立即唤回。
         // 通用控制/随航活动时系统拥有触控栏：不截图、不自愈、不抢，
         // 否则会和系统合成互相踩（表现为模块栏被顶掉/闪烁）。
-        guard !UniversalControlWatchdog.isSystemOwnsTouchBar(sidecarState: sidecarStatus.state) else {
+        guard !systemOwnsTouchBar else {
             degenerateWindowChecks = 0
             return
         }
@@ -6769,7 +6977,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         // 视图存在、坐标正常，但系统模态中间区实际为空（只剩叉号）。
         // 每 10 秒才截一次实体 Touch Bar，连续两次为空才做普通重呈现。
         if windows.isEmpty == false,
-           !UniversalControlWatchdog.isSystemOwnsTouchBar(sidecarState: sidecarStatus.state),
+           !systemOwnsTouchBar,
            Date().timeIntervalSince(lastInvisibleProbeAt) > 60 {
             lastInvisibleProbeAt = Date()
             let result = classifyRealTouchBar(stage: "watchdog")
@@ -7031,8 +7239,12 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             lastPresentedItemIdentifiers = identifiers
             lastPresentedAt = Date()
         }
-        DispatchQueue.main.async { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self] in
             guard let self else { return }
+            guard self.touchBarPower.displayState != 2 else {
+                AppLog.write("Touch Bar already awake; skipped wake request")
+                return
+            }
             let visible = self.touchBarPower.ensureVisible()
             AppLog.write(String(
                 format: "Touch Bar power wake visible=%@ delay=%.1fms",
@@ -7076,31 +7288,58 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     /// 已连接 → 断开，回到通用控制；未连接 → 连接随航。
     /// 设置页里的“连接随航”按钮通过 connectSidecarFromSettings 保持单向连接。
     @objc private func openSidecar() {
-        guard !SidecarPilotEngine.isPipelineRunning else {
-            AppLog.write("sidecar toggle skipped: pipeline running")
+        guard !SidecarPilotEngine.isPipelineRunning, !sidecarTogglePreparing else {
+            AppLog.write("sidecar toggle ignored: another transition is active")
             return
         }
-        let devices = SidecarConnectionReader.read()
-        SidecarConnectionMonitor.apply(devices)
-        if devices?.isEmpty == false {
-            AppLog.write("sidecar toggle -> disconnect to Universal Control")
-            disconnectSidecarFromSettings()
-        } else {
-            AppLog.write("sidecar toggle -> connect Sidecar")
-            connectSidecarFromSettings()
+        sidecarTogglePreparing = true
+        beginSidecarConnectingLocally(message: "正在切换模式")
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let devices = SidecarConnectionReader.read()
+            await MainActor.run {
+                guard let self else { return }
+                SidecarConnectionMonitor.apply(devices)
+                if devices?.isEmpty == false {
+                    AppLog.write("sidecar toggle -> disconnect to Universal Control")
+                    self.runSidecarDisconnect()
+                } else {
+                    AppLog.write("sidecar toggle -> connect Sidecar")
+                    self.runSidecarConnect(repair: false)
+                }
+            }
         }
     }
 
     @objc private func connectSidecarFromSettings() {
-        guard sidecarStatus.state != "connecting" else {
+        guard sidecarStatus.state != "connecting", !SidecarPilotEngine.isPipelineRunning else {
             AppLog.write("sidecar launch skipped: already connecting")
             return
         }
         persistSidecarTargetField()
         beginSidecarConnectingLocally()
+        runSidecarConnect(repair: false)
+    }
+
+    private func runSidecarConnect(repair: Bool) {
         Task { @MainActor in
-            let result = await SidecarPilotEngine.connect { message, detail in
+            sidecarTogglePreparing = false
+            let result = await SidecarPilotEngine.connect(repair: repair) { message, detail in
                 self.sidecarStatus = SidecarStatus(state: "connecting", message: message, detail: detail)
+                SidecarPilotEngine.writeTouchBarState(self.sidecarStatus)
+                self.updateSidecarButton(animated: true)
+                self.refreshSettingsWindow()
+            }
+            self.applySidecarEngineResult(result)
+        }
+    }
+
+    private func runSidecarDisconnect() {
+        Task { @MainActor in
+            sidecarTogglePreparing = false
+            let result = await SidecarPilotEngine.disconnect { message, detail in
+                self.sidecarStatus = SidecarStatus(state: "connecting", message: message, detail: detail)
+                SidecarPilotEngine.writeTouchBarState(self.sidecarStatus)
+                self.updateSidecarButton(animated: true)
                 self.refreshSettingsWindow()
             }
             self.applySidecarEngineResult(result)
@@ -7137,6 +7376,17 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         )
         sidecarSpinTimer?.invalidate()
         sidecarSpinTimer = nil
+        if result.success, result.message == "随航已断开" {
+            sidecarShouldRestoreMainBar = mainBarShown
+            sidecarSessionConnected = false
+            SidecarConnectionMonitor.apply([])
+        } else if result.success, result.message == "随航连接成功" || result.message == "随航已连接" {
+            sidecarSessionConnected = true
+            sidecarShouldRestoreMainBar = false
+            SidecarConnectionMonitor.apply([SidecarPilotEngine.loadTargetDevice()])
+        } else if !result.success {
+            sidecarShouldRestoreMainBar = mainBarShown && !sidecarSessionConnected
+        }
         updateSidecarButton(animated: true)
         rebuildMenu()
         refreshSettingsWindow()
@@ -7146,21 +7396,32 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
 
     private func scheduleSidecarStatusReset() {
         let stateURL = SidecarPilotEngine.touchBarStateURL
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+        let delay: TimeInterval = sidecarStatus.message.contains("已断开")
+            ? 0.8
+            : (sidecarStatus.state == "failure" ? 4.5 : 10)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, SidecarPilotEngine.isPipelineRunning == false else { return }
             SidecarPilotEngine.writeTouchBarState(.idle)
             if (try? String(contentsOf: stateURL, encoding: .utf8))?.hasPrefix("idle\n") == true {
                 self.sidecarStatus = .idle
+                self.sidecarTransientShownAt = nil
+                self.updateSidecarButton(animated: true)
                 self.rebuildMenu()
                 self.refreshSettingsWindow()
+                if self.sidecarShouldRestoreMainBar {
+                    self.sidecarShouldRestoreMainBar = false
+                    AppLog.write("sidecar released Touch Bar; restoring module bar")
+                    self.autoShowMain()
+                }
             }
         }
     }
 
     /// 点按后立刻反馈：本地切到 connecting 并启动旋转帧，避免几百毫秒“按了没反应”。
-    private func beginSidecarConnectingLocally() {
-        sidecarStatus = SidecarStatus(state: "connecting", message: "正在连接 iPad", detail: "准备")
+    private func beginSidecarConnectingLocally(message: String = "正在连接 iPad") {
+        sidecarStatus = SidecarStatus(state: "connecting", message: message, detail: "")
         sidecarFrame = 1
+        SidecarPilotEngine.writeTouchBarState(sidecarStatus)
         updateSidecarButton(animated: true)
         startSidecarSpinTimer()
         AppLog.write("sidecar local connecting feedback")
@@ -7193,13 +7454,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         }
         persistSidecarTargetField()
         beginSidecarConnectingLocally()
-        Task { @MainActor in
-            let result = await SidecarPilotEngine.connect(repair: true) { message, detail in
-                self.sidecarStatus = SidecarStatus(state: "connecting", message: message, detail: detail)
-                self.refreshSettingsWindow()
-            }
-            self.applySidecarEngineResult(result)
-        }
+        runSidecarConnect(repair: true)
     }
 
     @objc private func togglePillBorders() {
@@ -8130,8 +8385,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
-            guard url.scheme?.lowercased() == "barcontrol",
-                  url.host?.lowercased() == "sidecar" else { continue }
+            guard url.scheme?.lowercased() == "barcontrol" else { continue }
+            if url.host?.lowercased() == "display" {
+                guard url.pathComponents.dropFirst().first?.lowercased() == "restore" else {
+                    AppLog.write("display URL rejected path=\(url.path)")
+                    continue
+                }
+                Task { @MainActor in
+                    let outcome = await BuiltinDisplayController.shared.setBuiltinDisabled(false)
+                    AppLog.write("display URL restore success=\(outcome.success) detail=\(outcome.message)")
+                }
+                continue
+            }
+            guard url.host?.lowercased() == "sidecar" else { continue }
             let action = url.pathComponents.dropFirst().first ?? "toggle"
             guard ["connect", "disconnect", "toggle", "repair"].contains(action.lowercased()) else {
                 AppLog.write("sidecar URL rejected path=\(url.path)")
@@ -8152,6 +8418,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        ChargingLimitController.shared.restoreSystemSettingSynchronously(reason: "quit")
         AdapterDischargeController.shared.restoreSynchronously()
         // 退出即解锁：事件监听随进程消失，键盘本身会恢复；这里同步清掉持久化状态，
         // 避免下次启动时突然又把键盘锁上。
@@ -8185,6 +8452,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @MainActor
 struct CodexTouchBarApp {
     static func main() {
+        if CommandLine.arguments.contains("--restore-internal-display") {
+            exit(BuiltinDisplayController.restoreFromCommandLine())
+        }
         if CommandLine.arguments.contains("--keyboard-lock-probe") {
             exit(KeyboardLockProbe.run())
         }

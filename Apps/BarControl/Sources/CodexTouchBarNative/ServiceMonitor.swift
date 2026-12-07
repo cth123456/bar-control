@@ -158,10 +158,21 @@ enum ServiceMonitor {
     static func userServices() -> [Service] {
         let url = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/BarControl/services.json")
-        guard let data = try? Data(contentsOf: url),
-              let raw = try? JSONDecoder().decode([ServiceTemplate].self, from: data)
-        else { return [] }
-        return raw.compactMap(\.service)
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        return decodeUserServices(data)
+    }
+
+    /// Decode entries independently so one malformed custom row cannot hide
+    /// every other valid service in the user's registry.
+    static func decodeUserServices(_ data: Data) -> [Service] {
+        guard let rows = try? JSONSerialization.jsonObject(with: data) as? [Any] else { return [] }
+        return rows.compactMap { row in
+            guard JSONSerialization.isValidJSONObject(row),
+                  let rowData = try? JSONSerialization.data(withJSONObject: row),
+                  let template = try? JSONDecoder().decode(ServiceTemplate.self, from: rowData)
+            else { return nil }
+            return template.service
+        }
     }
 
     struct ServiceTemplate: Codable {
@@ -213,6 +224,23 @@ enum ServiceMonitor {
 
     enum State: Sendable { case running, stopped, onDemand, unknown }
 
+    struct GroupedServiceIndices: Equatable {
+        let resident: [Int]
+        let scheduled: [Int]
+    }
+
+    /// Preserve source indices when grouping rows; detailed probes are stored in
+    /// the original service order, which may interleave resident and scheduled items.
+    static func groupedIndices(isScheduled: [Bool]) -> GroupedServiceIndices {
+        var resident: [Int] = []
+        var scheduled: [Int] = []
+        for (index, isScheduled) in isScheduled.enumerated() {
+            if isScheduled { scheduled.append(index) }
+            else { resident.append(index) }
+        }
+        return GroupedServiceIndices(resident: resident, scheduled: scheduled)
+    }
+
     struct Snapshot: Equatable, Sendable {
         let runningCount: Int
         let totalCount: Int
@@ -239,6 +267,11 @@ enum ServiceMonitor {
     }()
     private static var refreshing = false
     private static var lastRefresh = Date.distantPast
+    private static var detailsRefreshing = false
+    private static var pendingDetailCallbacks: [@MainActor (DetailedSnapshot) -> Void] = []
+    private static var cachedDetailedSnapshot: DetailedSnapshot?
+    private static var cachedDetailedServices: [Service] = []
+    private static var lastDetailedRefresh = Date.distantPast
 
     /// 菜单及状态计时器只读缓存；网络和进程探测在后台，最多每 15 秒一轮。
     static func refreshIfNeeded(onUpdate: @escaping @MainActor (Snapshot) -> Void) {
@@ -256,16 +289,31 @@ enum ServiceMonitor {
 
     /// Richer snapshot for the services window. Reuses the same probes but
     /// also captures PIDs / HTTP codes and the latest file per service folder.
-    static func refreshDetailsIfNeeded(onUpdate: @escaping @MainActor (DetailedSnapshot) -> Void) {
-        guard !refreshing, Date().timeIntervalSince(lastRefresh) >= 15 else { return }
-        refreshing = true
-        let items = services()
+    static func refreshDetailsIfNeeded(
+        for items: [Service],
+        onUpdate: @escaping @MainActor (DetailedSnapshot) -> Void
+    ) {
+        if let cachedDetailedSnapshot,
+           cachedDetailedServices == items,
+           Date().timeIntervalSince(lastDetailedRefresh) < 15 {
+            onUpdate(cachedDetailedSnapshot)
+            return
+        }
+        if detailsRefreshing {
+            pendingDetailCallbacks.append(onUpdate)
+            return
+        }
+        detailsRefreshing = true
+        pendingDetailCallbacks.append(onUpdate)
         Task {
             let next = await collectDetailed(items)
-            cachedSnapshot = next.snapshot
-            lastRefresh = Date()
-            refreshing = false
-            onUpdate(next)
+            cachedDetailedSnapshot = next
+            cachedDetailedServices = items
+            lastDetailedRefresh = Date()
+            detailsRefreshing = false
+            let callbacks = pendingDetailCallbacks
+            pendingDetailCallbacks.removeAll(keepingCapacity: true)
+            callbacks.forEach { $0(next) }
         }
     }
 

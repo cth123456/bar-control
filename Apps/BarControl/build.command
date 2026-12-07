@@ -4,17 +4,38 @@ set -euo pipefail
 PROJECT_DIR=${0:A:h}
 PRODUCT_NAME="Bar Control"
 APP_BUNDLE="$PROJECT_DIR/dist/$PRODUCT_NAME.app"
+DISTRIBUTION_BUILD=${BARCONTROL_DISTRIBUTION_BUILD:-0}
 SIGN_IDENTITY=${SIGN_IDENTITY:--}
 CLOUDKIT_PROFILE=${CLOUDKIT_PROFILE:-}
 PRIVATE_BUILD_ENV="$PROJECT_DIR/.signing/build.env"
-[[ -f "$PRIVATE_BUILD_ENV" ]] && source "$PRIVATE_BUILD_ENV"
-ENTITLEMENTS_PATH=${BARCONTROL_ENTITLEMENTS:-"$PROJECT_DIR/.signing/BarControl.entitlements"}
-
-if [[ -z "$CLOUDKIT_PROFILE" && -f "$PROJECT_DIR/.signing/BarControlCloudKit.provisionprofile" ]]; then
-    CLOUDKIT_PROFILE="$PROJECT_DIR/.signing/BarControlCloudKit.provisionprofile"
-fi
-if [[ "$SIGN_IDENTITY" == "-" && -n "$CLOUDKIT_PROFILE" ]]; then
-    SIGN_IDENTITY=$(/usr/bin/security find-identity -v -p codesigning | /usr/bin/awk -F '"' '/Apple Development/ { print $2; exit }')
+if [[ "$DISTRIBUTION_BUILD" == "1" ]]; then
+    # A Mac Team Provisioning Profile is device-bound and must never leak into
+    # a public GitHub build. CloudKit is optional; CloudKitRelay already falls
+    # back to local-only mode when these entitlements are absent.
+    CLOUDKIT_PROFILE=""
+    BARCONTROL_CLOUDKIT_CONTAINER=""
+    ENTITLEMENTS_PATH=""
+    SIGN_IDENTITY=${BARCONTROL_DISTRIBUTION_SIGN_IDENTITY:-$(
+        /usr/bin/security find-identity -v -p codesigning \
+            | /usr/bin/awk -F '"' '/Developer ID Application/ { print $2; exit }'
+    )}
+    if [[ -z "$SIGN_IDENTITY" || "$SIGN_IDENTITY" == "-" ]]; then
+        echo "缺少 Developer ID Application 证书。不能用 Apple Development/设备描述文件发布给其他 Mac。" >&2
+        exit 2
+    fi
+    if [[ "$SIGN_IDENTITY" != *"Developer ID Application"* ]]; then
+        echo "公共发布身份必须是 Developer ID Application；收到：$SIGN_IDENTITY" >&2
+        exit 2
+    fi
+else
+    [[ -f "$PRIVATE_BUILD_ENV" ]] && source "$PRIVATE_BUILD_ENV"
+    ENTITLEMENTS_PATH=${BARCONTROL_ENTITLEMENTS:-"$PROJECT_DIR/.signing/BarControl.entitlements"}
+    if [[ -z "$CLOUDKIT_PROFILE" && -f "$PROJECT_DIR/.signing/BarControlCloudKit.provisionprofile" ]]; then
+        CLOUDKIT_PROFILE="$PROJECT_DIR/.signing/BarControlCloudKit.provisionprofile"
+    fi
+    if [[ "$SIGN_IDENTITY" == "-" && -n "$CLOUDKIT_PROFILE" ]]; then
+        SIGN_IDENTITY=$(/usr/bin/security find-identity -v -p codesigning | /usr/bin/awk -F '"' '/Apple Development/ { print $2; exit }')
+    fi
 fi
 
 cd "$PROJECT_DIR"
@@ -40,13 +61,26 @@ fi
 if [[ -n "$CLOUDKIT_PROFILE" && -f "$CLOUDKIT_PROFILE" && -f "$ENTITLEMENTS_PATH" && "$SIGN_IDENTITY" != "-" ]]; then
     /usr/bin/ditto "$CLOUDKIT_PROFILE" "$APP_BUNDLE/Contents/embedded.provisionprofile"
     /usr/bin/codesign --force --deep --options runtime --entitlements "$ENTITLEMENTS_PATH" --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+elif [[ "$DISTRIBUTION_BUILD" == "1" ]]; then
+    /usr/bin/codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 else
     /usr/bin/codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 fi
 
-# The power helper must run as root from a shell, where the hardened runtime
-# without matching entitlements gets it SIGKILLed. Re-sign just that binary
-# without the runtime flag; the app bundle's own signature stays untouched.
-/usr/bin/codesign --force --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/MacOS/barcontrol-power-helper"
+# The power helper is invoked by sudo. It still needs the hardened runtime
+# for public notarization, plus the library-validation exception for the
+# Swift runtime. Re-sign it separately because sudo rewrites the bundle's
+# top-level signature boundary.
+if [[ "$DISTRIBUTION_BUILD" == "1" ]]; then
+    /usr/bin/codesign --force --options runtime --timestamp \
+        --entitlements "$PROJECT_DIR/PowerHelper.entitlements" \
+        --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/MacOS/barcontrol-power-helper"
+else
+    # Local installs use a development identity and must not depend on Apple's
+    # timestamp service being reachable; release builds still require a timestamp.
+    /usr/bin/codesign --force --options runtime \
+        --entitlements "$PROJECT_DIR/PowerHelper.entitlements" \
+        --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/MacOS/barcontrol-power-helper"
+fi
 
 echo "$APP_BUNDLE"

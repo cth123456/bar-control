@@ -135,7 +135,11 @@ enum InterfaceDetailContent {
         }
 
         add(makeVerdictCard(
-            PowerDiagnosis.verdict(specs: specs, metrics: metrics)
+            PowerDiagnosis.verdict(
+                specs: specs,
+                metrics: metrics,
+                policy: PowerFlowPolicyStore.current
+            )
         ))
 
         let footer = label(

@@ -1,4 +1,4 @@
-# Bar Control 0.40.6（原生 Swift 版）
+# Bar Control 0.40.9（原生 Swift 版）
 
 这是一个独立的 macOS 菜单栏 App，不调用、不启动、也不依赖 BetterTouchTool。下载 Release 中的 `BarControl-版本号.zip` 后解压并将 App 移到“应用程序”即可。Touch Bar、AI coding、能源流、电源策略、系统监控、Touch Bar 亮度和菜单栏工具均包含在主 App 中，不需要按模块分别下载。
 
@@ -10,6 +10,17 @@
 - 随航空闲时保持紧凑深灰色；操作时在当前层展开，变蓝并显示四帧转动进度；成功变绿、失败变红，结果页至少完整展示 2.5 秒后再缩回双向默认态
 - `AI coding` 保持紧凑蓝色胶囊，图标颜色表示 Codex 状态
 - 整机监控在主层只显示一个 RunCat 风格动画，不再显示 `M70 / G53` 一类缩写；动画速度由整机实时功率驱动，颜色随功率从绿色、青色变为橙色、红色
+
+快捷指令可在 Mac 上使用“运行 Shell 脚本”调用内置随航，不再依赖已卸载的独立随航管家：
+
+```sh
+/usr/bin/open 'barcontrol://sidecar/connect'    # 连接 iPad Sidecar 屏幕
+/usr/bin/open 'barcontrol://sidecar/disconnect' # 断开并回到通用控制
+/usr/bin/open 'barcontrol://sidecar/toggle'     # 根据当前状态切换
+/usr/bin/open 'barcontrol://sidecar/repair'     # 断开后修复并重连
+```
+
+原“iPad随航”“随航”“通用控制”快捷指令现已改为调用这些路由：前两者连接，通用控制断开。
 
 菜单栏“更多操作 → Touch Bar 动图”可以即时切换跑猫、咖啡、跑狗、水滴、引擎、麻薯、牛顿摆和史莱姆；选择会保存到下次启动，不再需要单独安装 RunCat。
 
@@ -102,27 +113,14 @@ iPhone 客户端源码位于相邻目录 `../BarControlRemote`。Mac 与 iPhone 
 真实控制走 macOS 26+ 的私有 PowerUI **Manual Charge Limit（MCL）**：
 
 - 优先充电 → 上限 100%，Mac 正常充满；
-- 负载均衡 → 上限 80%，电量 ≥80% 时立即停止充电；Mac 电量 <20% 时自动放回 100%；
-- 优先放电 → 同上限 80%，并在安装辅助组件后进一步通过 SMC `CHIE` 键断开充电器，让外接设备优先取电；Mac 电量 <20%、切回其他策略或退出 App 时自动恢复。
+- 负载均衡 → 按设置的区间（默认 80–90%）循环充电；达到上限停充，低于下限再充；
+- 优先放电 → 只调整系统充电上限；和其他供电策略一样，不会断开墙充，也不会改变墙充供电路径。
 
 读取随时可用；“已接入/上限xx%”会显示在“Mac 供电”标签上。
 
-**系统硬限制（实测）**：本机（MacBookPro17,1，macOS 27 固件 20457.x）已移除可写的充电 SMC 键（`CH0B/CH0C/CHTE` 不存在，`bfF0/bfD0/bfE0` 被系统 entitlement 锁死，root 也无效），开源方案（AlDente 旧版、battery.sh、batt）的写键路径全部失效。MCL 是唯一可用通道，且**低于 80% 的上限会被系统拒绝**（`PowerUISmartChargingErrorDomain Code=4`），所以 Mac 电量 <80% 时无法真正“停止充电”，此时策略只表现为“不外送给外接设备充电”。
+**系统硬限制（实测）**：本机（MacBookPro17,1，macOS 27 固件 20457.x）已移除可写的充电 SMC 键（`CH0B/CH0C/CHTE` 不存在，`bfF0/bfD0/bfE0` 被系统 entitlement 锁死，root 也无效），开源方案（AlDente 旧版、battery.sh、batt）的写键路径全部失效。PowerUI MCL 是唯一可用的系统充电上限通道，且**低于 80% 的上限会被系统拒绝**（`PowerUISmartChargingErrorDomain Code=4`）。MCL 只设定电池充电上限，不控制墙充是否连接；三种供电策略都不使用 SMC `CHIE` 断开墙充。
 
-### 可选：优先放电辅助组件
-
-“优先放电”若要真正断开充电器，需要一次管理员授权安装特权组件。**直接在面板里选择「优先放电」就会自动弹出安装授权**（可取消）；也可以在菜单栏 → Touch Bar 设置 → “安装放电辅助组件（优先放电）…”手动触发。命令行等价方式：
-
-```sh
-./install-power-helper.command    # 需输入一次密码；可重复运行
-./uninstall-power-helper.command  # 恢复充电器并删除特权文件
-```
-
-安装脚本只做三件事：把 `barcontrol-power-helper` 复制到 `/Library/PrivilegedHelperTools/`（root:wheel，755）、写入 `/etc/sudoers.d/barcontrol-power-helper`（只放行 `discharge on/off`、`status`、`probe` 四条固定命令）、做一次写回探测。App 通过 `sudo -n` 调用，绝不弹密码；未安装时界面显示“未安装放电组件”，其他策略不受影响。
-
-注意：CHIE 写入在部分新固件上可能被拒绝（安装脚本的 `probe` 会直接告诉你结果）。若被拒绝，“优先放电”退回到系统 80% 上限行为，不会产生副作用。
-
-该 helper 已包含在主 App 包内，正常下载和使用不需要单独下载文件。只有用户主动使用“优先放电”并接受管理员授权时才安装到系统；卸载请运行 `./uninstall-power-helper.command`，或在设置中卸载该组件。helper 无独立界面，也不提供额外功能入口。
+旧版 Bar Control 曾提供通过 SMC `CHIE` 断开墙充的辅助组件；当前策略不再调用断充功能。升级后若旧版本曾由 Bar Control 断开墙充，新版本启动时会尝试恢复。若已安装旧辅助组件并希望移除，可运行 `./uninstall-power-helper.command`。
 
 ## Touch Bar 亮度
 
@@ -145,9 +143,11 @@ iPhone 客户端源码位于相邻目录 `../BarControlRemote`。Mac 与 iPhone 
    收录依据是本机二进制扫描（`NSTouchBar` / `DFRFoundation` / `makeTouchBar` 符号）、Apple 支持文档、iMore 的 Touch Bar 应用清单，以及 Affinity、iTerm2、Blackmagic 的官方说明。名单可在「Touch Bar 设置 › 让位应用」里逐项开关，「添加其他应用…」可以直接选任意 `.app` 读取真实 bundle id，菜单里的「当前应用：在此应用让位」可临时增删。
 
    **自动识别**（默认开启）：名单之外的应用如果自己占用了触控栏，DFR 会把我们的系统模态窗口压成 0 宽；连续两次检测到这种情况就把它记进「自动识别」列表，下次它到前台直接让位，不需要再人工查它支不支持 Touch Bar。识别结果在「让位应用」窗口里可以单独关掉。系统没有公开接口能查询“某个应用是否使用触控栏”，所以这条规则只在系统真的把触控栏交给该应用时生效；如果某个应用始终抢不过我们的模态栏，仍可用菜单里的「当前应用：在此应用让位」一键加入。
-2. **输入焦点**：前台应用的焦点在文本输入框（辅助功能接口读取 `AXTextField`/`AXTextArea` 等）且最近 3 秒内有按键时让出中间区域，停止输入 3 秒后模块栏自动回来。该规则可在设置里关闭；未授予辅助功能权限时自动失效。Electron 类应用（如 Obsidian）不暴露焦点，检测不到。
+2. **输入焦点**：前台应用的焦点在文本输入框（辅助功能接口读取 `AXTextField`/`AXTextArea` 等）且最近 3 秒内有按键时让出中间区域，停止输入 3 秒后模块栏自动回来。AX 能确认焦点不是文本框时不会让位；若应用不暴露焦点或 AX 读取失败，则以最近键盘输入作为短时兜底，因此刚按过快捷键也可能短暂让位。该规则可在设置里关闭。
 
-用户手动收起模块栏后，自愈、唤醒和应用切换都不再自动弹回；点固定区图标或设置里的“显示模块栏”可以恢复，并在本次停留期间保持显示。
+用户手动收起模块栏后，自愈、唤醒和应用切换都不会立刻弹回。收起时按「Touch Bar 设置 › 手动收起后保持隐藏」的设定暂停：可选 15 分钟、30 分钟、1 小时、3 小时或直到手动打开；暂停到期后恢复常驻自动显示。点固定区图标或设置里的“显示模块栏”会立即取消暂停。
+
+模块栏没有展开时（手动收起、应用让位、系统浮层期间），固定区始终保留 Bar Control 入口：托盘项缺失或不可见时会自动重绑，并定期重申可见状态；重绑采用先注册新项再撤旧项，避免固定区出现无图标的空窗。
 
 ## 更新检查与关于
 
@@ -169,3 +169,7 @@ iPhone 客户端源码位于相邻目录 `../BarControlRemote`。Mac 与 iPhone 
 供应商后端由 `~/Library/Application Support/BarControl/backend-mode.json` 统一管理，Bar Control 与 PhoneCodex 共用。`auto` 会优先使用 CC Switch 的 `~/.cc-switch`，找不到时回退到原 Codex++ 私有库；也可选择 `ccswitch`、`codexpp`，或填写自定义数据库与 settings 路径。双击 `configure-provider-backend.command` 即可选择，配置示例见 `backend-mode.example.json`。
 
 余额检测只向供应商配置中的同源 HTTPS 端点发起请求，不输出或刷新密钥。仓库不再保存 Apple Team、CloudKit 容器或个人中继地址；旧 CloudKit 客户端作为可选后备，仅在本机 `.signing/` 提供描述文件、entitlements 与 `build.env` 时启用。
+
+## MacBook 内建屏幕
+
+「Touch Bar 设置 → 显示与布局 → 关闭 MacBook 内建屏幕」使用外接屏为主屏；仅在检测到点亮的真实外屏时允许关闭，外屏断开或退出 Bar Control 时尝试恢复。该功能依赖未公开的 macOS 显示接口，可能随系统更新失效；实现参考与恢复限制见 [`docs/builtin-display-control.md`](docs/builtin-display-control.md)。紧急恢复命令：`'/Applications/Bar Control.app/Contents/MacOS/CodexTouchBarNative' --restore-internal-display`。

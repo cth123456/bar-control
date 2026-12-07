@@ -32,6 +32,7 @@ final class PowerMenuControlsView: NSView {
     private let limitLabel = NSTextField(labelWithString: "")
     let limitIcon = NSImageView()
     private var maximum = 100
+    private var minimum = 80
     var onEco: (() -> Void)?
     /// +5 / -5 from the inline arrows.
     var onStep: ((Int) -> Void)?
@@ -108,8 +109,9 @@ final class PowerMenuControlsView: NSView {
         NSBezierPath(roundedRect: capsule, xRadius: 13, yRadius: 13).fill()
     }
 
-    func update(lowPower: Bool, busy: Bool, maximum: Int, effective: Int?, supported: Bool) {
+    func update(lowPower: Bool, busy: Bool, maximum: Int, minimum: Int = 80, effective: Int?, supported: Bool) {
         self.maximum = maximum
+        self.minimum = minimum
         let color: NSColor = lowPower ? .systemGreen : .secondaryLabelColor
         ecoButton.contentTintColor = color
         ecoButton.layer?.backgroundColor = color.withAlphaComponent(lowPower ? 0.12 : 0.07).cgColor
@@ -117,7 +119,7 @@ final class PowerMenuControlsView: NSView {
         ecoButton.isEnabled = !busy
         limitLabel.stringValue = "上限 \(maximum)%"
         limitLabel.textColor = supported ? .labelColor : .tertiaryLabelColor
-        limitDown.isEnabled = supported && maximum > 80
+        limitDown.isEnabled = supported && maximum > minimum
         limitUp.isEnabled = supported && maximum < 100
         limitDown.contentTintColor = limitDown.isEnabled ? .labelColor : .tertiaryLabelColor
         limitUp.contentTintColor = limitUp.isEnabled ? .labelColor : .tertiaryLabelColor

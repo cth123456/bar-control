@@ -2,13 +2,14 @@ import XCTest
 @testable import CodexTouchBarNative
 
 final class ChargingLimitTests: XCTestCase {
-    func testChargingPolicyAllowsFullCharge() {
+    func testChargingPriorityRespectsConfiguredUpperLimit() {
         XCTAssertEqual(
             PowerFlowPolicy.charging.chargingLimitDecision(
                 macBatteryPercent: 80,
-                externalBatteryPercent: 10
+                externalBatteryPercent: 10,
+                balancedUpper: 90
             ),
-            .allowFullCharge
+            .hold(percent: 90)
         )
     }
 
@@ -32,20 +33,20 @@ final class ChargingLimitTests: XCTestCase {
     }
 
     func testSailingKeepsBatteryInsideBand() {
-        // 达到上限：停在上限不再充。
+        // 达到上限：进入涓流放电阶段，目标切到下限。
         XCTAssertEqual(
             PowerFlowPolicy.balanced.chargingLimitDecision(
                 macBatteryPercent: 91, externalBatteryPercent: 60, balancedLower: 80, balancedUpper: 90
             ),
-            .hold(percent: 90)
+            .hold(percent: 80)
         )
         XCTAssertEqual(
             PowerFlowPolicy.balanced.chargingLimitDecision(
                 macBatteryPercent: 90, externalBatteryPercent: 60, balancedLower: 80, balancedUpper: 90
             ),
-            .hold(percent: 90)
+            .hold(percent: 80)
         )
-        // 掉到下限：放到上限重新充。
+        // 掉到下限：切回上限重新充。
         XCTAssertEqual(
             PowerFlowPolicy.balanced.chargingLimitDecision(
                 macBatteryPercent: 80, externalBatteryPercent: 60, balancedLower: 80, balancedUpper: 90
@@ -58,10 +59,17 @@ final class ChargingLimitTests: XCTestCase {
             ),
             .hold(percent: 90)
         )
-        // 区间中间：压到下限，保持不充。
+        // 区间中间：保持当前迟滞阶段，不来回抖动。
         XCTAssertEqual(
             PowerFlowPolicy.balanced.chargingLimitDecision(
                 macBatteryPercent: 85, externalBatteryPercent: 60, balancedLower: 80, balancedUpper: 90
+            ),
+            .hold(percent: 90)
+        )
+        XCTAssertEqual(
+            PowerFlowPolicy.balanced.chargingLimitDecision(
+                macBatteryPercent: 85, externalBatteryPercent: 60,
+                balancedLower: 80, balancedUpper: 90, sailingActive: true
             ),
             .hold(percent: 80)
         )
@@ -72,21 +80,38 @@ final class ChargingLimitTests: XCTestCase {
             PowerFlowPolicy.balanced.chargingLimitDecision(
                 macBatteryPercent: 95, externalBatteryPercent: 65, balancedLower: 80, balancedUpper: 85
             ),
-            .hold(percent: 85)
+            .hold(percent: 80)
         )
         XCTAssertEqual(
             PowerFlowPolicy.balanced.chargingLimitDecision(
                 macBatteryPercent: 95, externalBatteryPercent: 65, balancedLower: 85, balancedUpper: 90
             ),
-            .hold(percent: 90)
+            .hold(percent: 85)
         )
-        // 低于固件下限的配置被钳到 80：此时 95% 已在上限之上，停在上限。
+        // 50–79% 是自定义区间，决策本身保留用户值，不偷偷钳回 80%。
         XCTAssertEqual(
             PowerFlowPolicy.balanced.chargingLimitDecision(
                 macBatteryPercent: 95, externalBatteryPercent: 65, balancedLower: 60, balancedUpper: 90
             ),
-            .hold(percent: 90)
+            .hold(percent: 60)
         )
+    }
+
+    func testEffectiveCustomLimitSupportsFiftyToSeventyNine() {
+        XCTAssertEqual(ChargingLimitConstants.effectiveLimit(policyLimit: 50, maximum: 90, minimum: 50), 50)
+        XCTAssertEqual(ChargingLimitConstants.effectiveLimit(policyLimit: 79, maximum: 90, minimum: 50), 79)
+        XCTAssertEqual(ChargingLimitConstants.effectiveLimit(policyLimit: 50, maximum: 60, minimum: 50), 50)
+    }
+
+    func testBalancedBandHysteresisOnlyChangesAtEitherEndpoint() {
+        XCTAssertTrue(PowerFlowPolicyStore.nextBalancedSailingState(
+            batteryPercent: 90, lower: 50, upper: 90, wasSailing: false))
+        XCTAssertTrue(PowerFlowPolicyStore.nextBalancedSailingState(
+            batteryPercent: 70, lower: 50, upper: 90, wasSailing: true))
+        XCTAssertFalse(PowerFlowPolicyStore.nextBalancedSailingState(
+            batteryPercent: 50, lower: 50, upper: 90, wasSailing: true))
+        XCTAssertFalse(PowerFlowPolicyStore.nextBalancedSailingState(
+            batteryPercent: 70, lower: 50, upper: 90, wasSailing: false))
     }
 
     func testBalancedChargesWhenMacIsBelowTwentyPercent() {

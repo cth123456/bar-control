@@ -190,10 +190,14 @@ final class UpdateInstaller {
         BACKUP=\(quote(backup.path))
         while kill -0 "$PID" 2>/dev/null; do sleep 0.2; done
         rm -rf "$BACKUP"
-        if [ -d "$TARGET" ]; then mv "$TARGET" "$BACKUP" || exit 1; fi
+        if [ -d "$TARGET" ] && ! mv "$TARGET" "$BACKUP"; then
+          \(openLine)
+          exit 1
+        fi
         if ! /usr/bin/ditto "$SOURCE" "$TARGET"; then
           rm -rf "$TARGET"
           if [ -d "$BACKUP" ]; then mv "$BACKUP" "$TARGET"; fi
+          if [ -d "$TARGET" ]; then \(openLine); fi
           exit 1
         fi
         /usr/bin/xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true

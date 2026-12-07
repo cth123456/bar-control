@@ -31,6 +31,16 @@ final class TouchBarYieldPolicyTests: XCTestCase {
         XCTAssertFalse(TouchBarYieldPolicy.shouldYield(bundleID: "com.apple.finder"))
     }
 
+    /// 启动台（macOS 27 起是 Apps.app）、调度中心这类全屏启动器会临时接管
+    /// 中间区域，必须默认让位；否则模块栏 0 宽会被自愈逻辑误判成故障，
+    /// 反复深度重建并重绑托盘项，固定区图标就会闪一下消失。
+    func testLauncherOverlaysYieldByDefault() {
+        for id in ["com.apple.apps.launcher", "com.apple.exposelauncher", "com.apple.Spotlight"] {
+            XCTAssertTrue(TouchBarYieldPolicy.isDefault(id), "让位名单缺少 \(id)")
+            XCTAssertTrue(TouchBarYieldPolicy.shouldYield(bundleID: id))
+        }
+    }
+
     func testDefaultAppCanBeDisabledAndReEnabled() {
         TouchBarYieldPolicy.setEnabled(false, for: "com.apple.Safari")
         XCTAssertFalse(TouchBarYieldPolicy.shouldYield(bundleID: "com.apple.Safari"))
@@ -54,6 +64,9 @@ final class TouchBarYieldPolicyTests: XCTestCase {
         XCTAssertFalse(TouchBarYieldPolicy.shouldYieldForTextFocus(isEditing: true, isTyping: false))
         XCTAssertFalse(TouchBarYieldPolicy.shouldYieldForTextFocus(isEditing: false, isTyping: true))
         XCTAssertFalse(TouchBarYieldPolicy.shouldYieldForTextFocus(isEditing: false, isTyping: false))
+        XCTAssertFalse(TouchBarYieldPolicy.shouldYieldForTextFocus(isEditing: nil, isTyping: true),
+                       "AX 焦点不可读时不能仅凭全局按键收起模块")
+        XCTAssertFalse(TouchBarYieldPolicy.shouldYieldForTextFocus(isEditing: nil, isTyping: false))
         XCTAssertGreaterThan(TouchBarYieldPolicy.typingWindow, 0)
     }
 

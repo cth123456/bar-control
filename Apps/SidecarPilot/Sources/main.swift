@@ -20,13 +20,15 @@ private let requestedAction = ProcessInfo.processInfo.environment["SIDECAR_PILOT
 private let envNativeHost = ProcessInfo.processInfo.environment["SIDECAR_PILOT_NATIVE_HOST"] == "1"
 /// 无窗口的明确动作：connect 只连接、不切换；供 iPad 快捷指令使用。
 private let headlessConnectMode = requestedAction == "connect"
+/// Bar Control 设置页里的明确断开动作：无窗口执行断开后退出。
+private let headlessDisconnectMode = requestedAction == "disconnect"
 /// 普通启动（Finder / iPad 快捷指令的 open -n）默认也走 headless 连接：
 /// 只连显示器、不弹设置窗口、连完退出。需要设置时加 --settings 或按住 Option。
 private let settingsRequested = CommandLine.arguments.contains("--settings")
     || NSEvent.modifierFlags.contains(.option)
-private let defaultHeadlessLaunch = !envNativeHost && !headlessConnectMode
+private let defaultHeadlessLaunch = !envNativeHost && !headlessConnectMode && !headlessDisconnectMode
     && requestedAction != "repair" && !settingsRequested
-private let connectOnlyMode = headlessConnectMode || defaultHeadlessLaunch
+private let connectOnlyMode = headlessConnectMode || headlessDisconnectMode || defaultHeadlessLaunch
 private let nativeHostMode = envNativeHost || connectOnlyMode
 private let repairMode = requestedAction == "repair"
 private let isStandaloneLaunch = !nativeHostMode && !repairMode
@@ -60,6 +62,14 @@ private struct PilotConfiguration: Codable {
         return UserDefaults.standard.string(forKey: "TargetDevice")?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
+}
+
+private struct LastActionRecord: Codable {
+    let timestamp: Date
+    let source: String
+    let success: Bool
+    let message: String
+    let detail: String
 }
 
 /// 随航的连接、断开和状态查询都走系统私有的 SidecarCore，也就是 BetterDisplay
@@ -358,6 +368,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private var connectionStatusLabel: NSTextField?
     private var connectionMethodLabel: NSTextField?
     private var connectionRouteLabel: NSTextField?
+    private var macSessionLabel: NSTextField?
+    private var recentActionLabel: NSTextField?
+    private var recentActionDetailLabel: NSTextField?
     private var diagnosticMessageLabel: NSTextField?
     private var discoveredDevices: [String] = []
     private var statusRefreshTimer: Timer?
@@ -411,12 +424,30 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             statusItem?.menu = menu
         }
 
-        if targetDevice.isEmpty && !repairMode {
+        if defaultHeadlessLaunch {
+            // 旧版 iPad 快捷指令通过“在 Mac 上打开随航管家”跨设备触发。
+            // 保留这个无窗口入口，但把真正的连接交给 Bar Control 内置引擎，
+            // 避免两个 App 各自建立 Sidecar 会话。
+            let connectURL = URL(string: "barcontrol://sidecar/connect")!
+            if NSWorkspace.shared.open(connectURL) {
+                log("shortcut compatibility bridge forwarded connect to Bar Control")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    NSApp.terminate(nil)
+                }
+                return
+            }
+            log("shortcut bridge could not open Bar Control URL; falling back to embedded connector")
+            startPipeline(allowToggle: false)
+        } else if targetDevice.isEmpty && !repairMode {
             writeTouchBarState(state: "idle", message: "请先配置随航设备", detail: "打开随航管家设置")
             showConfiguration()
         } else if nativeHostMode || repairMode {
             // connect 动作永远执行连接；native-host 的默认行为仍是切换。
-            startPipeline(allowToggle: envNativeHost && !repairMode && !connectOnlyMode)
+            if headlessDisconnectMode {
+                startDisconnectPipeline()
+            } else {
+                startPipeline(allowToggle: envNativeHost && !repairMode && !connectOnlyMode)
+            }
         } else {
             // 清掉上次异常退出可能遗留的 success/failure，避免 Bar Control
             // 一直停在绿色“连接成功 + 多少秒”的页面。
@@ -615,46 +646,65 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
                 NSApp.activate(ignoringOtherApps: true)
                 return
             }
-            let content = NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 540))
-            let title = NSTextField(labelWithString: "配置随航设备")
+            let content = NSView(frame: NSRect(x: 0, y: 0, width: 560, height: 600))
+            let title = NSTextField(labelWithString: "随航管家")
             title.font = .systemFont(ofSize: 20, weight: .semibold)
-            title.frame = NSRect(x: 28, y: 496, width: 480, height: 28)
+            title.frame = NSRect(x: 28, y: 558, width: 480, height: 28)
             content.addSubview(title)
             let version = NSTextField(labelWithString: Self.appVersionText)
             version.font = .systemFont(ofSize: 11)
             version.textColor = .tertiaryLabelColor
             version.alignment = .right
-            version.frame = NSRect(x: 300, y: 502, width: 208, height: 16)
+            version.frame = NSRect(x: 300, y: 564, width: 208, height: 16)
             content.addSubview(version)
-            let status = NSTextField(labelWithString: "连接状态：正在查询…")
-            status.font = .systemFont(ofSize: 13, weight: .medium)
-            status.frame = NSRect(x: 28, y: 462, width: 480, height: 20)
+            let status = NSTextField(labelWithString: "Mac 检测：正在查询…")
+            status.font = .systemFont(ofSize: 16, weight: .semibold)
+            status.frame = NSRect(x: 28, y: 522, width: 504, height: 22)
             self.connectionStatusLabel = status
             content.addSubview(status)
+            let session = NSTextField(labelWithString: "Mac 会话：正在读取…")
+            session.font = .systemFont(ofSize: 12, weight: .medium)
+            session.textColor = .secondaryLabelColor
+            session.frame = NSRect(x: 28, y: 496, width: 504, height: 18)
+            self.macSessionLabel = session
+            content.addSubview(session)
+            let recentAction = NSTextField(labelWithString: "最近操作：暂无记录")
+            recentAction.font = .systemFont(ofSize: 12, weight: .medium)
+            recentAction.frame = NSRect(x: 28, y: 472, width: 504, height: 18)
+            self.recentActionLabel = recentAction
+            content.addSubview(recentAction)
+            let recentActionDetail = NSTextField(wrappingLabelWithString: "锁屏时不会显示 App 窗口；解锁后可在此查看无头连接结果。")
+            recentActionDetail.font = .systemFont(ofSize: 11)
+            recentActionDetail.textColor = .secondaryLabelColor
+            recentActionDetail.frame = NSRect(x: 28, y: 446, width: 504, height: 20)
+            self.recentActionDetailLabel = recentActionDetail
+            content.addSubview(recentActionDetail)
             let method = NSTextField(labelWithString: "连接链路：无法判定；软件调用路径：尚无记录")
             method.textColor = .secondaryLabelColor
-            method.frame = NSRect(x: 28, y: 438, width: 480, height: 18)
+            method.frame = NSRect(x: 28, y: 422, width: 504, height: 18)
             self.connectionMethodLabel = method
             content.addSubview(method)
-            let route = NSTextField(labelWithString: "当前会话链路：无法判定（USB / 无线）")
+            let route = NSTextField(labelWithString: "会话链路：无法判定（USB / 无线）；无法验证 iPad 当前画面")
             route.textColor = .secondaryLabelColor
-            route.frame = NSRect(x: 28, y: 416, width: 480, height: 18)
+            route.frame = NSRect(x: 28, y: 400, width: 504, height: 18)
             self.connectionRouteLabel = route
             content.addSubview(route)
             let prerequisites = NSTextField(wrappingLabelWithString: "连接前请确认 Mac 与 iPad 型号及系统版本支持 Sidecar、登录同一 Apple 账户并开启双重认证和 Handoff。无线连接需 Wi‑Fi、蓝牙开启且设备在范围内；USB 连接需可传数据的线缆并在提示时信任此电脑。iPad 需解锁并开启“光标与键盘”。")
             prerequisites.textColor = .secondaryLabelColor
-            prerequisites.frame = NSRect(x: 28, y: 356, width: 480, height: 54)
+            prerequisites.frame = NSRect(x: 28, y: 340, width: 504, height: 54)
             self.prerequisitesLabel = prerequisites
             content.addSubview(prerequisites)
-            let description = NSTextField(labelWithString: "链路无法可靠判定时显示“无法判定”；镜像/扩展模式由 macOS 与 iPad 决定，本 App 不修改。")
-            description.frame = NSRect(x: 28, y: 332, width: 480, height: 18)
+            let description = NSTextField(labelWithString: "Mac 登记不代表 iPad 有画面；锁屏新连可能要解锁。")
+            description.font = .systemFont(ofSize: 11)
+            description.textColor = .secondaryLabelColor
+            description.frame = NSRect(x: 28, y: 316, width: 504, height: 18)
             content.addSubview(description)
 
             let deviceNames = SidecarBridge.availableDeviceNames()
             self.discoveredDevices = deviceNames
             let field = NSTextField(string: targetDevice)
             field.placeholderString = "例如：我的 iPad"
-            let choices = NSPopUpButton(frame: NSRect(x: 28, y: 296, width: 480, height: 28), pullsDown: false)
+            let choices = NSPopUpButton(frame: NSRect(x: 28, y: 280, width: 504, height: 28), pullsDown: false)
             choices.addItem(withTitle: deviceNames.isEmpty ? "未发现设备，正在重试…" : "选择已发现设备…")
             choices.addItems(withTitles: deviceNames)
             if !targetDevice.isEmpty, deviceNames.contains(targetDevice) {
@@ -666,49 +716,49 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             choices.action = #selector(self.deviceChoiceChanged(_:))
             content.addSubview(choices)
             self.devicePicker = choices
-            field.frame = NSRect(x: 28, y: 260, width: 480, height: 28)
+            field.frame = NSRect(x: 28, y: 244, width: 504, height: 28)
             content.addSubview(field)
             self.deviceField = field
 
             let hint = NSTextField(wrappingLabelWithString: "列表为空时先完成上面的系统条件并等待刷新；也可手动输入系统“显示器”菜单中的设备名称。")
             hint.textColor = .secondaryLabelColor
-            hint.frame = NSRect(x: 28, y: 232, width: 480, height: 20)
+            hint.frame = NSRect(x: 28, y: 216, width: 504, height: 20)
             content.addSubview(hint)
             let permissions = NSTextField(wrappingLabelWithString: "备用系统界面连接需要辅助功能和自动化权限；直连与重连不依赖这两项。")
             permissions.textColor = .secondaryLabelColor
-            permissions.frame = NSRect(x: 28, y: 206, width: 480, height: 20)
+            permissions.frame = NSRect(x: 28, y: 190, width: 504, height: 20)
             self.permissionLabel = permissions
             content.addSubview(permissions)
             let openPrivacy = NSButton(title: "打开辅助功能设置", target: self, action: #selector(self.openAccessibilitySettings))
-            openPrivacy.frame = NSRect(x: 28, y: 168, width: 160, height: 30)
+            openPrivacy.frame = NSRect(x: 28, y: 150, width: 160, height: 30)
             content.addSubview(openPrivacy)
-            let connect = NSButton(title: "检查并连接", target: self, action: #selector(self.connectFromMenu))
-            connect.frame = NSRect(x: 196, y: 168, width: 96, height: 30)
+            let connect = NSButton(title: "连接随航", target: self, action: #selector(self.connectFromMenu))
+            connect.frame = NSRect(x: 196, y: 150, width: 104, height: 30)
             content.addSubview(connect)
             let disconnect = NSButton(title: "断开随航", target: self, action: #selector(self.disconnectFromMenu))
-            disconnect.frame = NSRect(x: 300, y: 168, width: 96, height: 30)
+            disconnect.frame = NSRect(x: 308, y: 150, width: 104, height: 30)
             content.addSubview(disconnect)
             let displays = NSButton(title: "打开显示器设置", target: self, action: #selector(self.openDisplaySettings))
-            displays.frame = NSRect(x: 404, y: 168, width: 108, height: 30)
+            displays.frame = NSRect(x: 420, y: 150, width: 112, height: 30)
             content.addSubview(displays)
             let message = NSTextField(labelWithString: "")
-            message.frame = NSRect(x: 28, y: 136, width: 480, height: 18)
+            message.frame = NSRect(x: 28, y: 122, width: 504, height: 18)
             self.configurationMessage = message
             content.addSubview(message)
             let save = NSButton(title: "保存", target: self, action: #selector(self.saveConfiguration))
             save.keyEquivalent = "\r"
             let rescan = NSButton(title: "重新扫描设备", target: self, action: #selector(self.rescanDevices))
-            rescan.frame = NSRect(x: 28, y: 96, width: 120, height: 30)
+            rescan.frame = NSRect(x: 28, y: 82, width: 120, height: 30)
             content.addSubview(rescan)
-            save.frame = NSRect(x: 408, y: 50, width: 100, height: 30)
+            save.frame = NSRect(x: 432, y: 42, width: 100, height: 30)
             content.addSubview(save)
             let export = NSButton(title: "导出诊断日志…", target: self, action: #selector(self.exportDiagnosticLog))
-            export.frame = NSRect(x: 28, y: 50, width: 150, height: 30)
+            export.frame = NSRect(x: 28, y: 42, width: 150, height: 30)
             content.addSubview(export)
             let diagnosticMessage = NSTextField(labelWithString: "")
             diagnosticMessage.font = .systemFont(ofSize: 11)
             diagnosticMessage.textColor = .secondaryLabelColor
-            diagnosticMessage.frame = NSRect(x: 28, y: 24, width: 480, height: 18)
+            diagnosticMessage.frame = NSRect(x: 28, y: 16, width: 504, height: 18)
             self.diagnosticMessageLabel = diagnosticMessage
             content.addSubview(diagnosticMessage)
 
@@ -721,6 +771,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             self.refreshConnectionStatus()
+            self.refreshMacSessionStatus()
+            self.refreshRecentActionStatus()
             if targetDevice.isEmpty, deviceNames.count == 1 {
                 self.deviceField?.stringValue = deviceNames[0]
                 self.configurationMessage?.stringValue = "已自动选中唯一发现的设备；确认后点击检查并连接。"
@@ -833,6 +885,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             let safeValue: [String: Any] = ["method": value["method"] ?? "", "device": value["device"] ?? ""]
             let safeData = try JSONSerialization.data(withJSONObject: safeValue, options: [.prettyPrinted, .sortedKeys])
             try safeData.write(to: temporaryDirectory.appendingPathComponent("last-connection.json"), options: .atomic)
+        }
+        if FileManager.default.fileExists(atPath: lastActionURL.path) {
+            let data = try Data(contentsOf: lastActionURL)
+            try data.write(to: temporaryDirectory.appendingPathComponent("last-action.json"), options: .atomic)
         }
 
         let systemLog = runCommand("/usr/bin/log", [
@@ -1049,14 +1105,61 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             let method = connected ? (self.loadLastConnectionMethod() ?? "系统或 Bar Control 建立") : (self.loadLastConnectionMethod() ?? "—")
             self.setConnectionStatus(connected ? "已连接" : "未连接", method: method)
         }
+        refreshMacSessionStatus()
+        refreshRecentActionStatus()
+    }
+
+    private func refreshMacSessionStatus() {
+        guard configurationWindow?.isVisible == true else { return }
+        let message: String
+        if let session = CGSessionCopyCurrentDictionary() as? [String: Any] {
+            let locked = session["CGSSessionScreenIsLocked"] as? Bool ?? false
+            message = locked
+                ? "Mac 会话：屏幕已锁定；解锁后可查看连接结果"
+                : "Mac 会话：已解锁"
+        } else {
+            message = "Mac 会话：当前启动环境无法读取登录状态"
+        }
+        macSessionLabel?.stringValue = message
+    }
+
+    private func refreshRecentActionStatus() {
+        guard configurationWindow?.isVisible == true else { return }
+        guard let data = try? Data(contentsOf: lastActionURL) else {
+            recentActionLabel?.stringValue = "最近操作：暂无记录"
+            recentActionLabel?.textColor = .labelColor
+            recentActionDetailLabel?.stringValue = "锁屏时不会显示 App 窗口；解锁后可在此查看无头连接结果。"
+            return
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let action = try? decoder.decode(LastActionRecord.self, from: data) else {
+            recentActionLabel?.stringValue = "最近操作：记录无法读取"
+            recentActionLabel?.textColor = .secondaryLabelColor
+            recentActionDetailLabel?.stringValue = "重新执行一次连接或断开即可更新记录。"
+            return
+        }
+        let time = DateFormatter.localizedString(from: action.timestamp, dateStyle: .none, timeStyle: .short)
+        recentActionLabel?.stringValue = "最近操作：\(action.source) · \(time)"
+        recentActionLabel?.textColor = action.success ? .systemGreen : .systemRed
+        let detail = action.detail.isEmpty ? action.message : "\(action.message) · \(action.detail)"
+        recentActionDetailLabel?.stringValue = detail
     }
 
     private func setConnectionStatus(_ status: String, method: String) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.connectionStatusLabel?.stringValue = "连接状态：\(status)"
+            let reportedStatus: String
+            switch status {
+            case "已连接": reportedStatus = "随航会话已登记"
+            case "未连接": reportedStatus = "未登记随航显示器"
+            case "连接中": reportedStatus = "正在请求连接"
+            case "断开中": reportedStatus = "正在请求断开"
+            default: reportedStatus = status
+            }
+            self.connectionStatusLabel?.stringValue = "Mac 检测：\(reportedStatus)"
             self.connectionMethodLabel?.stringValue = "软件调用路径：\(method)"
-            self.connectionRouteLabel?.stringValue = "当前会话链路：无法判定（USB / 无线）"
+            self.connectionRouteLabel?.stringValue = "会话链路：无法判定（USB / 无线）；无法验证 iPad 当前画面"
             self.statusItem?.button?.title = status == "已连接" ? "✓ 随航" : (status == "连接中" || status == "断开中" ? "◌ 随航" : "随航管家")
             self.statusItem?.button?.toolTip = "\(status) · \(method)"
         }
@@ -1136,6 +1239,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     private func finish(success: Bool, message: String, detail: String) {
         log("finish success=\(success) message=\(message)")
+        saveLastAction(success: success, message: message, detail: detail)
         isPipelineRunning = false
         updateUI(message, detail: detail, spinning: false, success: success)
         if nativeHostMode {
@@ -1152,6 +1256,25 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
                 guard let self, !self.isPipelineRunning else { return }
                 self.writeTouchBarState(state: "idle", message: "随航 ⇄ 通用控制", detail: "")
             }
+        }
+    }
+
+    private func saveLastAction(success: Bool, message: String, detail: String) {
+        let source = envNativeHost ? "Bar Control" : (nativeHostMode ? "无窗口启动（快捷指令等）" : "随航管家")
+        let record = LastActionRecord(
+            timestamp: Date(),
+            source: source,
+            success: success,
+            message: message,
+            detail: detail
+        )
+        do {
+            try FileManager.default.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            try encoder.encode(record).write(to: lastActionURL, options: .atomic)
+        } catch {
+            log("last action write failed: \(error)")
         }
     }
 
@@ -1201,6 +1324,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private var logURL: URL { supportDirectory.appendingPathComponent("SidecarPilot.log") }
     private var touchBarStateURL: URL { supportDirectory.appendingPathComponent("touchbar-state.tsv") }
     private var lastConnectionURL: URL { supportDirectory.appendingPathComponent("last-connection.json") }
+    private var lastActionURL: URL { supportDirectory.appendingPathComponent("last-action.json") }
 
     private func writeTouchBarState(state: String, message: String, detail: String) {
         let cleanMessage = message.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ")
