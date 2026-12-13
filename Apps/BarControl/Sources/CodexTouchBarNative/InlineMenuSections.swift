@@ -85,7 +85,7 @@ final class InlineMenuSections {
         guard let header = headers[id] else { return }
         let textChangedSize = header.setSummary(summary)
         let badgesChangedSize = badges.map { header.setBadges($0) } ?? false
-        if textChangedSize || badgesChangedSize { menu?.update() }
+        _ = textChangedSize || badgesChangedSize
     }
 
     func setAccessory(_ view: NSView, for id: String) {
@@ -226,7 +226,11 @@ private final class InlineMenuHeader: NSView {
             height = 30
         }
         let changed = frame.height != height
-        setFrameSize(NSSize(width: frame.width, height: height))
+        // 视图一旦挂到 NSMenuItem，就不要再改高度。AppKit 会据此重新计算
+        // 整个菜单原点，表现为菜单跳到屏幕左上角；展开/收起由 isHidden 完成。
+        if enclosingMenuItem == nil {
+            setFrameSize(NSSize(width: frame.width, height: height))
+        }
         summaryLabel.isHidden = accessory != nil || expanded || !badges.isEmpty || summaryLabel.stringValue.isEmpty
         badgeViews.forEach { $0.isHidden = expanded }
         badgeContainer.isHidden = accessory != nil || expanded || badgeViews.isEmpty
@@ -383,7 +387,8 @@ private final class InlineMenuHeader: NSView {
 @MainActor
 private final class HitThroughContainer: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? {
-        super.hitTest(point)
+        guard let hit = super.hitTest(point), hit !== self else { return nil }
+        return hit
     }
 }
 
