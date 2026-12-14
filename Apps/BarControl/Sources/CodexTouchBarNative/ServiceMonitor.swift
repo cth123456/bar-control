@@ -122,6 +122,11 @@ enum ServiceMonitor {
                     actionTitle: "打开功能文件夹", action: .reveal(path: ".config/magpie"),
                     associatedAppPath: "/Applications/magpie.app",
                     isScheduled: false, logDirectory: nil),
+            Service(name: "Magpie 路由适配", role: "本地反向代理适配层（127.0.0.1:3437）",
+                    kind: .launchAgent(label: "local.magpie.routing-fix"),
+                    actionTitle: "打开功能文件夹", action: .reveal(path: "Library/Logs/MagpieRoutingFix"),
+                    associatedAppPath: nil,
+                    isScheduled: false, logDirectory: "Library/Logs/MagpieRoutingFix"),
             Service(name: "quarkd 提链服务", role: "网盘网页面板后端（127.0.0.1:18790）",
                     kind: .http(port: 18790, path: "/health"),
                     actionTitle: "打开功能文件夹", action: .reveal(path: "Library/Logs/QuarkBridge"),
@@ -137,12 +142,6 @@ enum ServiceMonitor {
                     actionTitle: "打开功能文件夹", action: .reveal(path: "Library/Logs/DailyMemoryMaintenance"),
                     associatedAppPath: nil,
                     isScheduled: true, logDirectory: "Library/Logs/DailyMemoryMaintenance"),
-            Service(name: "Ollama 按需休眠", role: "每 5 分钟在空闲时停掉 Ollama",
-                    kind: .launchAgent(label: "com.local.ollama-idle-sleeper"),
-                    actionTitle: nil, action: nil,
-                    associatedAppPath: nil,
-                    isScheduled: true,
-                    logDirectory: "Library/Logs/ollama-idle-sleeper"),
             Service(name: "Telegram 签到", role: "每天 03:00 自动签到",
                     kind: .launchAgent(label: "app.telegram-checkin-manager.daily"),
                     actionTitle: "打开功能文件夹",
@@ -273,9 +272,11 @@ enum ServiceMonitor {
     private static var cachedDetailedServices: [Service] = []
     private static var lastDetailedRefresh = Date.distantPast
 
-    /// 菜单及状态计时器只读缓存；网络和进程探测在后台，最多每 15 秒一轮。
-    static func refreshIfNeeded(onUpdate: @escaping @MainActor (Snapshot) -> Void) {
-        guard !refreshing, Date().timeIntervalSince(lastRefresh) >= 15 else { return }
+    /// 菜单及状态计时器只读缓存；网络和进程探测在后台。
+    /// 默认 5 秒一轮；打开菜单时传 0，确保打开时立即获取当前状态。
+    static func refreshIfNeeded(maxAge: TimeInterval = 5,
+                                onUpdate: @escaping @MainActor (Snapshot) -> Void) {
+        guard !refreshing, Date().timeIntervalSince(lastRefresh) >= maxAge else { return }
         refreshing = true
         let kinds = services().map(\.kind)
         Task {
@@ -291,11 +292,12 @@ enum ServiceMonitor {
     /// also captures PIDs / HTTP codes and the latest file per service folder.
     static func refreshDetailsIfNeeded(
         for items: [Service],
+        maxAge: TimeInterval = 5,
         onUpdate: @escaping @MainActor (DetailedSnapshot) -> Void
     ) {
         if let cachedDetailedSnapshot,
            cachedDetailedServices == items,
-           Date().timeIntervalSince(lastDetailedRefresh) < 15 {
+           Date().timeIntervalSince(lastDetailedRefresh) < maxAge {
             onUpdate(cachedDetailedSnapshot)
             return
         }

@@ -26,7 +26,8 @@ final class MenuSummaryCardsTests: XCTestCase {
         button.performClick(nil)
         XCTAssertTrue(sections.expanded.contains("clipboard"))
         XCTAssertFalse(detail.isHidden)
-        XCTAssertLessThan(header.frame.height, originalHeight)
+        // 展开只靠隐藏徽章实现：视图挂到 NSMenuItem 后改高度会让 AppKit 重算菜单原点。
+        XCTAssertEqual(header.frame.height, originalHeight)
         XCTAssertTrue(header.subviews.compactMap { $0 as? MenuSummaryBadgeView }.allSatisfy(\.isHidden))
         button.performClick(nil)
         XCTAssertTrue(detail.isHidden)

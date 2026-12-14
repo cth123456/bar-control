@@ -462,6 +462,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     private weak var systemDetailView: SystemDetailStripView?
     private weak var powerFlowView: PowerFlowPanelView?
     private weak var servicesWindowMenuItem: NSMenuItem?
+    private var servicesWindowRefreshTimer: Timer?
     private weak var settingsWindowMenuItem: NSMenuItem?
     private weak var clipboardHistoryView: ClipboardHistoryStripView?
     private weak var brightnessMenuItem: NSMenuItem?
@@ -3290,7 +3291,24 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         ) {
             self.makeServicesWindowBody(snapshot: state, services: services)
         }
-        ServiceMonitor.refreshDetailsIfNeeded(for: services) { [weak self] detailed in
+        servicesWindowRefreshTimer?.invalidate()
+        servicesWindowRefreshTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard NSApp.windows.contains(where: { $0.title == "服务" && $0.isVisible }) else {
+                    self.servicesWindowRefreshTimer?.invalidate()
+                    self.servicesWindowRefreshTimer = nil
+                    return
+                }
+                self.refreshServicesWindowDetails()
+            }
+        }
+        refreshServicesWindowDetails()
+    }
+
+    private func refreshServicesWindowDetails() {
+        let services = ServiceMonitor.services()
+        ServiceMonitor.refreshDetailsIfNeeded(for: services, maxAge: 5) { [weak self] detailed in
             guard let self else { return }
             self.refreshServicesWindowBody(
                 snapshot: detailed.snapshot,
@@ -3352,7 +3370,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         heroTitle.frame = NSRect(x: 60, y: 26, width: max(100, heroTextWidth - 40), height: 22)
         heroTitle.autoresizingMask = [.width]
         hero.addSubview(heroTitle)
-        let heroSub = NSTextField(labelWithString: "\(running + stopped + onDemand) 项服务 · 每 15 秒自动刷新")
+        let heroSub = NSTextField(labelWithString: "\(running + stopped + onDemand) 项服务 · 每 5 秒自动刷新")
         heroSub.font = .systemFont(ofSize: 11)
         heroSub.textColor = .secondaryLabelColor
         heroSub.lineBreakMode = .byTruncatingTail
@@ -5527,7 +5545,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             guard let self else { return }
             guard self.mainMenuIsOpen else { return }
             self.refreshSystemMetrics()
-            self.refreshServicesMenuItem()
+            self.refreshServicesMenuItem(force: true)
         }
         AppLog.write("menu open cached callback \(String(format: "%.1f", (CACurrentMediaTime() - started) * 1_000))ms")
     }
@@ -5981,8 +5999,8 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     }
 
     /// 服务探测不阻塞菜单或 3 秒状态刷新，跟踪期间只更新摘要。
-    private func refreshServicesMenuItem() {
-        ServiceMonitor.refreshIfNeeded { [weak self] _ in
+    private func refreshServicesMenuItem(force: Bool = false) {
+        ServiceMonitor.refreshIfNeeded(maxAge: force ? 0 : 5) { [weak self] _ in
             guard let self else { return }
             self.inlineMenuSections?.updateSummary(self.servicesSummary, for: "services", badges: self.serviceBadges)
             self.rebuildMenu()

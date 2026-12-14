@@ -69,6 +69,16 @@ final class ServiceRegistryTests: XCTestCase {
         }
     }
 
+    func testMagpieRoutingAdapterIsBuiltInResidentService() throws {
+        let service = try XCTUnwrap(
+            MainActor.assumeIsolated { ServiceMonitor.registry() }
+                .first { $0.name == "Magpie 路由适配" }
+        )
+        XCTAssertEqual(service.kind, .launchAgent(label: "local.magpie.routing-fix"))
+        XCTAssertFalse(service.isScheduled)
+        XCTAssertEqual(service.logDirectory, "Library/Logs/MagpieRoutingFix")
+    }
+
     func testServiceGroupsKeepOriginalIndicesWhenKindsAreInterleaved() {
         let groups = MainActor.assumeIsolated {
             ServiceMonitor.groupedIndices(isScheduled: [false, true, false, true, false])
