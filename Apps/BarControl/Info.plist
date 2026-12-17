@@ -2,17 +2,6 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>CFBundleURLTypes</key>
-	<array>
-		<dict>
-			<key>CFBundleURLName</key>
-			<string>Bar Control Sidecar actions</string>
-			<key>CFBundleURLSchemes</key>
-			<array>
-				<string>barcontrol</string>
-			</array>
-		</dict>
-	</array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh_CN</string>
 	<key>CFBundleDisplayName</key>
@@ -33,19 +22,30 @@
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>0.40.10</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>Bar Control Sidecar actions</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>barcontrol</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleVersion</key>
-	<string>107</string>
+	<string>111</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>LSMultipleInstancesProhibited</key>
 	<true/>
 	<key>LSUIElement</key>
 	<true/>
-	<key>NSHighResolutionCapable</key>
-	<true/>
 	<key>NSAccessibilityUsageDescription</key>
 	<string>仅在直连和重连失败时，操作显示器设置中的添加显示器菜单。</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>仅在前两种随航连接方式失败时，控制系统设置选择 iPad 作为随航显示器。</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
 </dict>
 </plist>

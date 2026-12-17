@@ -377,6 +377,7 @@ final class WindowActionRow: NSView {
     init(frame: NSRect, title: String, subtitle: String, symbol: String,
          value: String? = nil, toggle: Bool = false, symbolOff: String? = nil,
          image: NSImage? = nil,
+         toggleCenterYFromTop: CGFloat? = nil,
          target: AnyObject?, action: Selector) {
         self.title = title
         self.subtitle = subtitle
@@ -423,7 +424,6 @@ final class WindowActionRow: NSView {
             valueLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
             valueLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 96),
             toggleView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            toggleView.centerYAnchor.constraint(equalTo: centerYAnchor),
             subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
             subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
             subtitleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -40),
@@ -432,6 +432,11 @@ final class WindowActionRow: NSView {
             chevronView.widthAnchor.constraint(equalToConstant: 14),
             chevronView.heightAnchor.constraint(equalToConstant: 14),
         ])
+        if let toggleCenterYFromTop {
+            toggleView.centerYAnchor.constraint(equalTo: topAnchor, constant: toggleCenterYFromTop).isActive = true
+        } else {
+            toggleView.centerYAnchor.constraint(equalTo: centerYAnchor).isActive = true
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }

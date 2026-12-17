@@ -486,6 +486,26 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     /// 最近一次确认的 Touch Bar 操作时间；自动亮度用它判断是否空闲。
     private var lastTouchBarInteractionAt = Date.distantPast
     private var brightnessRefreshScheduled = false
+    private var customTouchBarBrightness = UserDefaults.standard.bool(forKey: TouchBarBrightnessPolicy.manualEnabledKey)
+    private var customTouchBarBrightnessPercent = TouchBarBrightnessPolicy.storedPercent(
+        key: TouchBarBrightnessPolicy.manualPercentKey, fallback: 80
+    )
+    private var automaticActiveBrightnessPercent = TouchBarBrightnessPolicy.storedPercent(
+        key: TouchBarBrightnessPolicy.automaticActivePercentKey,
+        fallback: TouchBarBrightnessPolicy.defaultActivePercent
+    )
+    private var automaticIdleBrightnessPercent = TouchBarBrightnessPolicy.storedPercent(
+        key: TouchBarBrightnessPolicy.automaticIdlePercentKey,
+        fallback: TouchBarBrightnessPolicy.defaultIdlePercent
+    )
+    private weak var customBrightnessSlider: NSSlider?
+    private weak var customBrightnessValue: NSTextField?
+    private var customBrightnessUpdateScheduled = false
+    private weak var automaticActiveBrightnessSlider: NSSlider?
+    private weak var automaticActiveBrightnessValue: NSTextField?
+    private weak var automaticIdleBrightnessSlider: NSSlider?
+    private weak var automaticIdleBrightnessValue: NSTextField?
+    private var automaticBrightnessUpdateScheduled = false
     /// 自动亮度：使用 Mac 或触控栏时为 0 档，真正空闲后回落到 1 档。
     private let touchBarActiveDimmingStep = TouchBarPower.maximumBrightnessStep
     private let touchBarIdleDimmingStep = TouchBarPower.maximumBrightnessStep + 1
@@ -687,6 +707,8 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     private var brightnessTimer: Timer?
     /// 常驻 DFR 自愈计时器：定期检测模块栏是否还在显示，消失则重新呈现。
     private var dfrWatchdogTimer: Timer?
+    /// Touch Bar 整条黑屏兜底计时器：主屏醒着但 DFR 面板报关闭时补一次唤醒。
+    private var touchBarHealthTimer: Timer?
     /// 原生 F1–F12 模式检测/恢复计时器。
     private var touchBarModeRepairTimer: Timer?
     /// 最近一次自愈时间，避免连续触发。
@@ -697,6 +719,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     private var degenerateWindowChecks = 0
     /// 屏幕/系统唤醒观察 token（block 观察需显式移除）。
     private var wakeObserverTokens: [NSObjectProtocol] = []
+    private var screenObserverTokens: [NSObjectProtocol] = []
     /// 锁屏状态：锁屏期间系统接管触控栏（我们的模态被挂起、窗口塌缩为 0 宽），
     /// 此时不做自愈（present 会被系统忽略）；解锁后统一重新呈现。
     private var isScreenLocked = false
@@ -729,6 +752,9 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     private var interfaceSpecs = InterfaceSpecs.empty
     private var interfaceSpecsReadAt = Date.distantPast
     private var interfaceSpecsPowerState: Bool?
+    private let cableConnectionMonitor = CableConnectionMonitor()
+    private var cableSnapshots: [Int: CablePortSnapshot] = [:]
+    private var cableAttachmentTokens: [Int: UUID] = [:]
     private var smokeRetainedView: NSView?
     private var smokeRetainedWindow: NSWindow?
     /// 主层布局日志去重：布局在多个计时器里调用，只在原点/宽度变化时记录。
@@ -751,6 +777,14 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             self.refreshSettingsWindow()
         }
         BuiltinDisplayController.shared.start()
+        UserDefaults.standard.register(defaults: [CableConnectionMonitor.enabledKey: true])
+        cableConnectionMonitor.onEvent = { [weak self] changes in
+            Task { @MainActor [weak self] in
+                guard UserDefaults.standard.bool(forKey: CableConnectionMonitor.enabledKey) else { return }
+                self?.handleCableConnectionChanges(changes)
+            }
+        }
+        cableConnectionMonitor.start()
         // 后台预热跑猫等所有动画帧图，避免主线程首次读盘拖慢呈现。
         PowerRunnerButton.warmFramesInBackground()
         // 启动时可能已处于锁屏状态（收不到锁定瞬间的通知），主动检测一次。
@@ -882,6 +916,11 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         }
         self.dfrWatchdogTimer = dfrTimer
         RunLoop.main.add(dfrTimer, forMode: .common)
+        let healthTimer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.repairTouchBarIfDisplayAsleep() }
+        }
+        self.touchBarHealthTimer = healthTimer
+        RunLoop.main.add(healthTimer, forMode: .common)
         // 屏幕唤醒 / 会话激活后，系统常会撤掉我们的 DFR 模态，主动补一次。
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         let screensWake = workspaceCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -890,6 +929,8 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
                 // 否则会盖掉别的应用（Safari/Bilibili 等）的触控栏内容。
                 // 用户想看模块栏时点固定区图标或菜单里的入口即可。
                 AppLog.write("screens did wake: restoring if persistent")
+                // 唤醒后 DFR 面板常停在不合成任何内容的状态，先声明一次用户活动。
+                TouchBarRecovery.wakeDisplay(reason: "screens wake", power: self?.touchBarPower)
                 if TouchBarPresentationPolicy.shouldAutoExpand(
                     persistent: self?.persistentModules == true,
                     yieldingToApp: self?.shouldYieldTouchBar == true,
@@ -902,6 +943,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         let systemWake = workspaceCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 AppLog.write("system did wake: restoring if persistent")
+                TouchBarRecovery.wakeDisplay(reason: "system wake", power: self?.touchBarPower)
                 if TouchBarPresentationPolicy.shouldAutoExpand(
                     persistent: self?.persistentModules == true,
                     yieldingToApp: self?.shouldYieldTouchBar == true,
@@ -920,6 +962,20 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             }
         }
         wakeObserverTokens = [screensWake, systemWake, systemSleep]
+        // 显示器重排 / 镜像切换 / 随航接入都会让 DFR 面板重新合成，
+        // 结束后补一次“活动 + 点亮”，避免整条栏停在黑屏。
+        let screensChanged = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                AppLog.write("screen parameters changed: repairing Touch Bar")
+                _ = self?.repairTouchBarDisplay(reason: "screen params")
+            }
+        }
+        screenObserverTokens = [screensChanged]
         // 锁屏/解锁监听：锁屏时系统接管触控栏，解锁后需要重新呈现才能交还。
         let distributed = DistributedNotificationCenter.default()
         let lockedToken = distributed.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
@@ -970,6 +1026,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     }
 
     func stop() {
+        cableConnectionMonitor.stop()
         BuiltinDisplayController.shared.stopAndRestore()
         refreshTimer?.invalidate()
         refreshTimer = nil
@@ -991,11 +1048,15 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         touchBarInputMonitor = nil
         dfrWatchdogTimer?.invalidate()
         dfrWatchdogTimer = nil
+        touchBarHealthTimer?.invalidate()
+        touchBarHealthTimer = nil
         touchBarModeRepairTimer?.invalidate()
         touchBarModeRepairTimer = nil
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         wakeObserverTokens.forEach { workspaceCenter.removeObserver($0) }
         wakeObserverTokens = []
+        screenObserverTokens.forEach { NotificationCenter.default.removeObserver($0) }
+        screenObserverTokens = []
         if let frontmostObserver { workspaceCenter.removeObserver(frontmostObserver) }
         frontmostObserver = nil
         let distributed = DistributedNotificationCenter.default()
@@ -1523,9 +1584,11 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             AppLog.write("smoke rescue checks passed")
             // 自动亮度：操作应落到 0 档，Mac 与触控栏都空闲后回落到 1 档（仅面板点亮时）。
             let brightnessWasEnabled = self.keepTouchBarMaximumBrightness
+            let manualBrightnessWasEnabled = self.customTouchBarBrightness
             let stepBefore = self.touchBarPower.currentDimmingStep()
             let displayOn = self.touchBarPower.displayState == 2
             self.keepTouchBarMaximumBrightness = true
+            self.customTouchBarBrightness = false
             self.lastTouchBarInteractionAt = Date()
             self.maintainTouchBarBrightness(macIdleOverride: .infinity)
             let activeStep = self.touchBarPower.currentDimmingStep()
@@ -1537,6 +1600,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
                 assert(idleStep == TouchBarPower.maximumBrightnessStep + 1, "idle Touch Bar should fall back one step")
             }
             self.keepTouchBarMaximumBrightness = brightnessWasEnabled
+            self.customTouchBarBrightness = manualBrightnessWasEnabled
             self.lastTouchBarInteractionAt = Date()
             self.maintainTouchBarBrightness()
             AppLog.write(
@@ -4867,6 +4931,13 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
                     symbolOff: nil,
                     value: ManualHideWindow(minutes: self.manualHideDurationMinutes, startedAt: Date()).label,
                     toggle: false, on: false),
+            RowSpec(id: "launchAtLogin", title: "登录时自动启动 Bar Control",
+                    subtitle: LoginItemController.requiresApproval ? "等待在系统设置的登录项中允许" : "登录 Mac 后自动运行",
+                    action: #selector(self.toggleLaunchAtLogin(_:)),
+                    symbol: "arrowshape.turn.up.right.circle",
+                    symbolOff: "arrowshape.turn.up.right.circle",
+                    value: nil,
+                    toggle: true, on: LoginItemController.switchIsOn),
         ]
         if BuiltinDisplayController.shared.verificationPending {
             displayLayoutRows.append(RowSpec(
@@ -4927,12 +4998,17 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             ]),
             ("亮度", "sun.max", "sun.max", [
                 RowSpec(id: "brightness", title: "Touch Bar 自动亮度",
-                        subtitle: "操作时 100%，空闲后回落到 80%",
+                        subtitle: "操作与空闲时分别使用下方设定的亮度",
                         action: #selector(self.toggleTouchBarMaximumBrightness),
                         symbol: "sun.max.fill",
                         symbolOff: "sun.max",
                         value: nil,
-                        toggle: true, on: self.keepTouchBarMaximumBrightness),
+                        toggle: true, on: self.keepTouchBarMaximumBrightness && !self.customTouchBarBrightness),
+                RowSpec(id: "customBrightness", title: "自定义 Touch Bar 亮度",
+                        subtitle: "按设定百分比保持亮度，不随空闲变化",
+                        action: #selector(self.toggleCustomTouchBarBrightness),
+                        symbol: "sun.max.fill", symbolOff: "sun.max",
+                        value: nil, toggle: true, on: self.customTouchBarBrightness),
                 RowSpec(id: "duoPercent", title: "菜单栏图标显示电量数字",
                         subtitle: "三合一图标右侧显示当前电量百分比",
                         action: #selector(self.toggleDuoPercent),
@@ -5061,6 +5137,21 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             pane.addSubview(sidecar)
             y += sidecar.frame.height + 16
         } else if group.0 == "硬件" {
+            let alertRow = WindowActionRow(
+                frame: NSRect(x: 0, y: y, width: contentWidth, height: 50),
+                title: "数据线插拔通知",
+                subtitle: "接入或拔出时显示设备、充电器与线缆 e-marker 规格",
+                symbol: "cable.connector",
+                value: nil,
+                toggle: true,
+                symbolOff: "cable.connector.slash",
+                target: self,
+                action: #selector(toggleCableConnectionNotification(_:))
+            )
+            alertRow.setSwitchState(on: UserDefaults.standard.bool(forKey: CableConnectionMonitor.enabledKey), animated: false)
+            settingsRows["cableNotifications"] = alertRow
+            pane.addSubview(alertRow)
+            y += 58
             let detail = makeSettingsInlineContent(id: "interface", width: contentWidth)
             detail.frame.origin = NSPoint(x: 0, y: y)
             detail.autoresizingMask = [.width]
@@ -5069,7 +5160,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         } else {
         let inlineIDs: Set<String> = ["menuModules", "yieldApps", "interface"]
         for spec in group.3 {
-            let rowHeight: CGFloat = spec.id == "balanced" ? 98 : (spec.id == "systemLimit" ? 82 : 50)
+            let rowHeight: CGFloat = spec.id == "balanced" ? 98 : (["systemLimit", "customBrightness"].contains(spec.id) ? 82 : (spec.id == "brightness" ? 116 : 50))
             let isInline = inlineIDs.contains(spec.id)
             let expanded = settingsInlineExpanded.contains(spec.id)
             let action = isInline
@@ -5083,6 +5174,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
                 value: isInline ? (expanded ? "收起" : "展开") : spec.value,
                 toggle: spec.toggle,
                 symbolOff: spec.symbolOff,
+                toggleCenterYFromTop: spec.id == "brightness" ? 22 : nil,
                 target: self,
                 action: action
             )
@@ -5098,6 +5190,78 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
                 row.setValueText(spec.value ?? "", symbol: spec.on ? spec.symbol : symbolOff, animated: false)
             }
             settingsRows[spec.id] = row
+            if spec.id == "customBrightness" {
+                let slider = NSSlider(value: Double(customTouchBarBrightnessPercent), minValue: 1, maxValue: 100,
+                                      target: self, action: #selector(changeCustomTouchBarBrightness(_:)))
+                slider.frame = NSRect(x: 50, y: 56, width: max(100, contentWidth - 138), height: 20)
+                slider.autoresizingMask = [.width]
+                slider.isContinuous = true
+                slider.isEnabled = customTouchBarBrightness
+                slider.setAccessibilityLabel("Touch Bar 亮度百分比，1 到 100")
+                row.addSubview(slider)
+                customBrightnessSlider = slider
+                let value = NSTextField(labelWithString: "\(customTouchBarBrightnessPercent)%")
+                value.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+                value.alignment = .right
+                value.textColor = .secondaryLabelColor
+                value.frame = NSRect(x: contentWidth - 80, y: 56, width: 64, height: 20)
+                value.autoresizingMask = [.minXMargin]
+                row.addSubview(value)
+                customBrightnessValue = value
+            }
+            if spec.id == "brightness" {
+                let activeLabel = NSTextField(labelWithString: "操作时")
+                activeLabel.font = .systemFont(ofSize: 11)
+                activeLabel.textColor = .secondaryLabelColor
+                activeLabel.frame = NSRect(x: 50, y: 43, width: 48, height: 18)
+                row.addSubview(activeLabel)
+
+                let activeSlider = NSSlider(value: Double(automaticActiveBrightnessPercent), minValue: 1, maxValue: 100,
+                                            target: self, action: #selector(changeAutomaticBrightness(_:)))
+                activeSlider.frame = NSRect(x: 100, y: 42, width: max(90, contentWidth - 188), height: 20)
+                activeSlider.autoresizingMask = [.width]
+                activeSlider.isContinuous = true
+                activeSlider.isEnabled = keepTouchBarMaximumBrightness && !customTouchBarBrightness
+                activeSlider.tag = 0
+                activeSlider.setAccessibilityLabel("Touch Bar 自动亮度，操作时百分比，1 到 100")
+                row.addSubview(activeSlider)
+                automaticActiveBrightnessSlider = activeSlider
+
+                let activeValue = NSTextField(labelWithString: "\(automaticActiveBrightnessPercent)%")
+                activeValue.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+                activeValue.alignment = .right
+                activeValue.textColor = .secondaryLabelColor
+                activeValue.frame = NSRect(x: contentWidth - 76, y: 42, width: 60, height: 18)
+                activeValue.autoresizingMask = [.minXMargin]
+                row.addSubview(activeValue)
+                automaticActiveBrightnessValue = activeValue
+
+                let idleLabel = NSTextField(labelWithString: "空闲后")
+                idleLabel.font = .systemFont(ofSize: 11)
+                idleLabel.textColor = .secondaryLabelColor
+                idleLabel.frame = NSRect(x: 50, y: 76, width: 48, height: 18)
+                row.addSubview(idleLabel)
+
+                let idleSlider = NSSlider(value: Double(automaticIdleBrightnessPercent), minValue: 1, maxValue: 100,
+                                          target: self, action: #selector(changeAutomaticBrightness(_:)))
+                idleSlider.frame = NSRect(x: 100, y: 75, width: max(90, contentWidth - 188), height: 20)
+                idleSlider.autoresizingMask = [.width]
+                idleSlider.isContinuous = true
+                idleSlider.isEnabled = keepTouchBarMaximumBrightness && !customTouchBarBrightness
+                idleSlider.tag = 1
+                idleSlider.setAccessibilityLabel("Touch Bar 自动亮度，空闲后百分比，1 到 100")
+                row.addSubview(idleSlider)
+                automaticIdleBrightnessSlider = idleSlider
+
+                let idleValue = NSTextField(labelWithString: "\(automaticIdleBrightnessPercent)%")
+                idleValue.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+                idleValue.alignment = .right
+                idleValue.textColor = .secondaryLabelColor
+                idleValue.frame = NSRect(x: contentWidth - 76, y: 75, width: 60, height: 18)
+                idleValue.autoresizingMask = [.minXMargin]
+                row.addSubview(idleValue)
+                automaticIdleBrightnessValue = idleValue
+            }
             if spec.id == "macLowThreshold" || spec.id == "deviceLowThreshold" {
                 row.identifier = NSUserInterfaceItemIdentifier(spec.id)
             }
@@ -5192,6 +5356,115 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         row.setSwitchState(on: next, animated: true)
         DuoMenuIcon.applySystemBatteryVisibility()
         AppLog.write("hide system battery=\(next)")
+    }
+
+    @objc private func toggleCableConnectionNotification(_ row: WindowActionRow) {
+        let next = !UserDefaults.standard.bool(forKey: CableConnectionMonitor.enabledKey)
+        UserDefaults.standard.set(next, forKey: CableConnectionMonitor.enabledKey)
+        cableConnectionMonitor.setEnabled(next)
+        row.setSwitchState(on: next, animated: true)
+        AppLog.write("cable connection notifications enabled=\(next)")
+        if next { PowerNotification.requestAuthorization() }
+    }
+
+    private func cacheCurrentCableSnapshots(specs: InterfaceSpecs, metrics: SystemMetrics) {
+        for port in specs.ports where port.hasCable || port.isChargerPort || port.deviceVendorID != nil {
+            cableSnapshots[port.portNumber] = CablePortSnapshot(
+                port: port,
+                metrics: metrics,
+                charger: specs.charger
+            )
+        }
+    }
+
+    private func handleCableConnectionChanges(_ changes: CablePortChanges) {
+        for port in changes.detached {
+            cableAttachmentTokens.removeValue(forKey: port)
+            guard let snapshot = cableSnapshots.removeValue(forKey: port) else {
+                AppLog.write("cable detach notification skipped port=\(port): no cached cable info")
+                continue
+            }
+            postCableConnectionNotice(snapshot, attached: false, port: port)
+        }
+        for port in changes.attached {
+            let token = UUID()
+            cableAttachmentTokens[port] = token
+            scheduleCableAttachmentSnapshot(port: port, token: token, attempt: 0)
+        }
+    }
+
+    private func scheduleCableAttachmentSnapshot(port: Int, token: UUID, attempt: Int) {
+        let delay: TimeInterval = attempt == 0 ? 0.35 : 0.55
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.cableAttachmentTokens[port] == token else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.cableAttachmentTokens[port] == token else { return }
+                let specs = await Task.detached(priority: .utility) {
+                    InterfaceSpecsReader.read()
+                }.value
+                guard self.cableAttachmentTokens[port] == token else { return }
+                let portSpec = specs.ports.first { $0.portNumber == port }
+                let hasIdentity = portSpec.map {
+                    $0.hasCable || $0.isChargerPort || $0.deviceVendorID != nil
+                } ?? false
+                if !hasIdentity, attempt < 2 {
+                    self.scheduleCableAttachmentSnapshot(port: port, token: token, attempt: attempt + 1)
+                    return
+                }
+                guard let portSpec else { return }
+                let metrics = await SystemMetricsReader.fetch()
+                guard self.cableAttachmentTokens[port] == token else { return }
+                let snapshot = CablePortSnapshot(
+                    port: portSpec,
+                    metrics: metrics,
+                    charger: specs.charger
+                )
+                self.cableSnapshots[port] = snapshot
+                self.cableAttachmentTokens.removeValue(forKey: port)
+                self.postCableConnectionNotice(snapshot, attached: true, port: port)
+            }
+        }
+    }
+
+    private func postCableConnectionNotice(
+        _ snapshot: CablePortSnapshot,
+        attached: Bool,
+        port: Int
+    ) {
+        guard UserDefaults.standard.bool(forKey: CableConnectionMonitor.enabledKey) else { return }
+        let notice = CableConnectionNoticeBuilder.make(snapshot: snapshot, attached: attached)
+        PowerNotification.post(
+            title: notice.title,
+            subtitle: notice.subtitle,
+            body: notice.body
+        )
+        AppLog.write(
+            "cable connection notification attached=\(attached) port=\(port) " +
+            "title=\(notice.title) cable=\(snapshot.cable != nil) charger=\(snapshot.isChargerPort)"
+        )
+    }
+
+    @objc private func toggleLaunchAtLogin(_ row: WindowActionRow) {
+        let next = !LoginItemController.switchIsOn
+        do {
+            try LoginItemController.setEnabled(next)
+            row.setSwitchState(on: LoginItemController.switchIsOn, animated: true)
+            AppLog.write("login item user change requested=\(next) status=\(LoginItemController.statusName)")
+            if LoginItemController.requiresApproval {
+                let alert = NSAlert()
+                alert.messageText = "需要允许登录项"
+                alert.informativeText = "请在系统设置 → 通用 → 登录项中允许 Bar Control。"
+                alert.addButton(withTitle: "好")
+                alert.runModal()
+            }
+        } catch {
+            row.setSwitchState(on: LoginItemController.switchIsOn, animated: true)
+            let alert = NSAlert()
+            alert.messageText = "无法更改自启动设置"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+        }
     }
 
     @objc private func toggleBuiltinDisplay(_ row: WindowActionRow) {
@@ -5907,6 +6180,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
                 interfaceSpecs = specs
                 interfaceSpecsReadAt = Date()
                 interfaceSpecsPowerState = next.externalPower
+                cacheCurrentCableSnapshots(specs: specs, metrics: next)
             }
             isMetricsRefreshing = false
             metricsFetchStartedAt = nil
@@ -6524,7 +6798,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     }
 
     private func maintainTouchBarBrightness(macIdleOverride: TimeInterval? = nil) {
-        guard keepTouchBarMaximumBrightness, !isScreenLocked else { return }
+        guard keepTouchBarMaximumBrightness || customTouchBarBrightness, !isScreenLocked else { return }
         let started = CACurrentMediaTime()
         defer {
             let elapsed = (CACurrentMediaTime() - started) * 1_000
@@ -6533,7 +6807,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             }
         }
         let now = Date()
-        let idle = TouchBarBrightnessPolicy.isIdle(
+        let idle = !customTouchBarBrightness && TouchBarBrightnessPolicy.isIdle(
             touchBarIdle: now.timeIntervalSince(lastTouchBarInteractionAt),
             macIdle: macIdleOverride ?? TouchBarBrightnessPolicy.macIdleTime(),
             delay: touchBarIdleDelay
@@ -6555,10 +6829,22 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         // 调光档位不是实际背光。按 Touch Bar 的真实 display ID 控制亮度，
         // 防止系统自动亮度把活跃档 0 仍压到约 12 nit。
         guard let actual = touchBarPower.actualBrightness(), actual.display_state == 2 else { return }
-        let level = idle ? TouchBarBrightnessPolicy.idleBrightness : TouchBarBrightnessPolicy.activeBrightness
+        guard let level = TouchBarBrightnessPolicy.targetBrightness(
+            automatic: keepTouchBarMaximumBrightness,
+            manualPercent: customTouchBarBrightness ? customTouchBarBrightnessPercent : nil,
+            idle: idle,
+            activePercent: automaticActiveBrightnessPercent,
+            idlePercent: automaticIdleBrightnessPercent
+        ) else { return }
         let changed = lastActualBrightnessTarget != level
-        if TouchBarBrightnessPolicy.shouldAdjust(current: actual.brightness, target: level, targetChanged: changed) {
-            guard touchBarPower.setActualBrightness(level) else { return }
+        if TouchBarBrightnessPolicy.shouldAdjust(current: actual.brightness, target: level,
+                                                targetChanged: changed || customTouchBarBrightness,
+                                                userRequested: changed,
+                                                enforceTarget: keepTouchBarMaximumBrightness) {
+            guard touchBarPower.setActualBrightness(level) else {
+                AppLog.write("Touch Bar brightness write failed target=\(level)")
+                return
+            }
         }
         lastActualBrightnessTarget = level
         let readback = touchBarPower.actualBrightness() ?? actual
@@ -6567,7 +6853,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             lastActualBrightnessLog = key
             AppLog.write(String(
                 format: "Touch Bar actual brightness %@ display=%d target=%.2f readback=%.3f nits=%.0f",
-                idle ? "idle" : "active", readback.display_id, level, readback.brightness, readback.nits
+                customTouchBarBrightness ? "manual" : (idle ? "idle" : "active"), readback.display_id, level, readback.brightness, readback.nits
             ))
         }
     }
@@ -7081,6 +7367,34 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         }
     }
 
+    /// 整条 Touch Bar（含系统固定区）黑屏时的恢复。
+    ///
+    /// DFR 面板有时会停在 `displayState=2`、亮度读回也正常，但 TouchBarServer
+    /// 不再往面板合成任何内容；实测只有“声明一次用户活动”能让它重建。
+    /// 这个入口同时挂到菜单、URL scheme、命令行与自动触发上，避免只能重启 App。
+    @discardableResult
+    func repairTouchBarDisplay(reason: String) -> Bool {
+        let outcome = TouchBarRecovery.wakeDisplay(reason: reason, power: touchBarPower)
+        ensureRescueEntryPoints()
+        // 只有我们自己这一层正在显示时才重挂模态，避免把别的 App 的触控栏盖掉。
+        if mainBarShown,
+           !userHiddenMainBar,
+           Date() >= mainBarHiddenUntil,
+           !shouldYieldTouchBar,
+           !systemOwnsTouchBar {
+            presentMainBar(userInitiated: true)
+        }
+        return outcome.changed
+    }
+
+    /// 主屏醒着时才允许主动唤醒触控栏：主屏睡着时声明用户活动会把整台机器点亮。
+    private func repairTouchBarIfDisplayAsleep() {
+        guard CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
+        guard touchBarPower.displayState != 2 else { return }
+        AppLog.write("touch bar display reported off while main display awake")
+        _ = repairTouchBarDisplay(reason: "display off")
+    }
+
     /// 暂停窗口到期后清掉持久化状态，让后续自动展示恢复正常。
     private func expireManualHideIfNeeded() {
         guard let window = manualHideWindow,
@@ -7298,7 +7612,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             }
             AppLog.write("coords \(parts.joined(separator: " ")) win=\(String(describing: self.sidecarButton?.window?.frame))")
         }
-        guard keepTouchBarMaximumBrightness else { return }
+        guard keepTouchBarMaximumBrightness || customTouchBarBrightness else { return }
         scheduleTouchBarBrightnessRefresh(after: 0.2)
     }
 
@@ -7483,7 +7797,11 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     }
 
     @objc private func toggleTouchBarMaximumBrightness() {
-        keepTouchBarMaximumBrightness.toggle()
+        keepTouchBarMaximumBrightness = customTouchBarBrightness || !keepTouchBarMaximumBrightness
+        if keepTouchBarMaximumBrightness {
+            customTouchBarBrightness = false
+            UserDefaults.standard.set(false, forKey: TouchBarBrightnessPolicy.manualEnabledKey)
+        }
         UserDefaults.standard.set(
             keepTouchBarMaximumBrightness,
             forKey: DefaultsKey.keepTouchBarMaximumBrightness
@@ -7497,6 +7815,71 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         }
         AppLog.write("Touch Bar automatic brightness=\(keepTouchBarMaximumBrightness)")
         settingsRows["brightness"]?.setSwitchState(on: keepTouchBarMaximumBrightness, animated: true)
+        settingsRows["customBrightness"]?.setSwitchState(on: customTouchBarBrightness, animated: true)
+        customBrightnessSlider?.isEnabled = customTouchBarBrightness
+        let automaticEnabled = keepTouchBarMaximumBrightness && !customTouchBarBrightness
+        automaticActiveBrightnessSlider?.isEnabled = automaticEnabled
+        automaticIdleBrightnessSlider?.isEnabled = automaticEnabled
+    }
+
+    @objc private func toggleCustomTouchBarBrightness() {
+        customTouchBarBrightness.toggle()
+        UserDefaults.standard.set(customTouchBarBrightness, forKey: TouchBarBrightnessPolicy.manualEnabledKey)
+        if customTouchBarBrightness {
+            keepTouchBarMaximumBrightness = false
+            UserDefaults.standard.set(false, forKey: DefaultsKey.keepTouchBarMaximumBrightness)
+            lastActualBrightnessTarget = nil
+            maintainTouchBarBrightness()
+        }
+        settingsRows["brightness"]?.setSwitchState(on: keepTouchBarMaximumBrightness, animated: true)
+        settingsRows["customBrightness"]?.setSwitchState(on: customTouchBarBrightness, animated: true)
+        customBrightnessSlider?.isEnabled = customTouchBarBrightness
+        let automaticEnabled = keepTouchBarMaximumBrightness && !customTouchBarBrightness
+        automaticActiveBrightnessSlider?.isEnabled = automaticEnabled
+        automaticIdleBrightnessSlider?.isEnabled = automaticEnabled
+        updateBrightnessMenuItem()
+        AppLog.write("Touch Bar manual brightness enabled=\(customTouchBarBrightness) percent=\(customTouchBarBrightnessPercent)")
+    }
+
+    @objc private func changeCustomTouchBarBrightness(_ slider: NSSlider) {
+        guard customTouchBarBrightness else { return }
+        customTouchBarBrightnessPercent = TouchBarBrightnessPolicy.clampedPercent(slider.doubleValue)
+        slider.doubleValue = Double(customTouchBarBrightnessPercent)
+        customBrightnessValue?.stringValue = "\(customTouchBarBrightnessPercent)%"
+        UserDefaults.standard.set(customTouchBarBrightnessPercent, forKey: TouchBarBrightnessPolicy.manualPercentKey)
+        // Coalesce continuous dragging, without rebuilding the settings window
+        // or doing synchronous hardware I/O for each pointer event.
+        guard !customBrightnessUpdateScheduled else { return }
+        customBrightnessUpdateScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self else { return }
+            self.customBrightnessUpdateScheduled = false
+            self.maintainTouchBarBrightness()
+        }
+    }
+
+    @objc private func changeAutomaticBrightness(_ slider: NSSlider) {
+        guard keepTouchBarMaximumBrightness, !customTouchBarBrightness else { return }
+        let percent = TouchBarBrightnessPolicy.clampedPercent(slider.doubleValue)
+        slider.doubleValue = Double(percent)
+        if slider.tag == 0 {
+            automaticActiveBrightnessPercent = percent
+            automaticActiveBrightnessValue?.stringValue = "\(percent)%"
+            UserDefaults.standard.set(percent, forKey: TouchBarBrightnessPolicy.automaticActivePercentKey)
+        } else {
+            automaticIdleBrightnessPercent = percent
+            automaticIdleBrightnessValue?.stringValue = "\(percent)%"
+            UserDefaults.standard.set(percent, forKey: TouchBarBrightnessPolicy.automaticIdlePercentKey)
+        }
+        // Merge continuous slider events so hardware I/O runs once after the drag settles.
+        guard !automaticBrightnessUpdateScheduled else { return }
+        automaticBrightnessUpdateScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self else { return }
+            self.automaticBrightnessUpdateScheduled = false
+            // Applies immediately if this slider controls the current active/idle band.
+            self.maintainTouchBarBrightness()
+        }
     }
 
     @objc private func showInterfaceDetails() {
@@ -8270,6 +8653,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var controller: TouchBarController?
     private var pendingSidecarShortcutActions: [String] = []
+    private var pendingTouchBarRepair = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let controller = TouchBarController()
@@ -8289,8 +8673,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.start()
         pendingSidecarShortcutActions.forEach { controller.handleSidecarShortcutAction($0) }
         pendingSidecarShortcutActions.removeAll()
+        if pendingTouchBarRepair {
+            pendingTouchBarRepair = false
+            _ = controller.repairTouchBarDisplay(reason: "url")
+        }
         PowerNotification.requestAuthorization()
-        registerLoginItem()
+        LoginItemController.applySavedPreferenceOnLaunch()
         controller.scheduleAutomaticUpdateCheck()
         if CommandLine.arguments.contains("--open-about") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { controller.debugOpenAboutWindow() }
@@ -8322,6 +8710,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if CommandLine.arguments.contains("--open-settings-hardware") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { controller.debugOpenSettingsHardware() }
+        }
+        if CommandLine.arguments.contains("--repair-touchbar") {
+            _ = controller.repairTouchBarDisplay(reason: "cli")
         }
         if CommandLine.arguments.contains("--open-settings-yield") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { controller.debugOpenSettingsYield() }
@@ -8415,6 +8806,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 continue
             }
+            if url.host?.lowercased() == "touchbar" {
+                guard url.pathComponents.dropFirst().first?.lowercased() == "repair" else {
+                    AppLog.write("touchbar URL rejected path=\(url.path)")
+                    continue
+                }
+                if let controller {
+                    _ = controller.repairTouchBarDisplay(reason: "url")
+                } else {
+                    pendingTouchBarRepair = true
+                }
+                continue
+            }
             guard url.host?.lowercased() == "sidecar" else { continue }
             let action = url.pathComponents.dropFirst().first ?? "toggle"
             guard ["connect", "disconnect", "toggle", "repair"].contains(action.lowercased()) else {
@@ -8445,25 +8848,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller?.stop()
     }
 
-    private func registerLoginItem() {
-        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
-        let service = SMAppService.mainApp
-        do {
-            if service.status == .notRegistered || service.status == .notFound {
-                try service.register()
-            }
-            let statusName = switch service.status {
-            case .notRegistered: "notRegistered"
-            case .enabled: "enabled"
-            case .requiresApproval: "requiresApproval"
-            case .notFound: "notFound"
-            @unknown default: "unknown"
-            }
-            AppLog.write("login item status=\(statusName)")
-        } catch {
-            AppLog.write("login item registration failed: \(error.localizedDescription)")
-        }
-    }
 }
 
 @main
