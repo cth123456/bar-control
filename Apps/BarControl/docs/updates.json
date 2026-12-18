@@ -10,8 +10,8 @@
       "url": "https://github.com/cth123456/bar-control/releases/tag/v0.40.14",
       "notes": "关于页可直接查看版本并一键下载、校验、替换更新；改进 Touch Bar 展开收起与黑屏恢复；自动亮度可分别设置操作时和空闲后百分比；新增数据线插拔通知；完善电源区间、随航连接与后台服务管理。",
       "asset_url": "https://github.com/cth123456/bar-control/releases/download/v0.40.14/BarControl-0.40.14.zip",
-      "sha256": "0a1ea9c31670f1d15f1a95b84120bd715a48758b21bd6bddab7ac3c51b6f8a8c",
-      "asset_size": 4212535
+      "sha256": "68ad68fa3dc27b483276eedd3a48b6fdada350500fa9b3126208dd06eb445431",
+      "asset_size": 4213012
     },
     {
       "version": "0.40.9",

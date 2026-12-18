@@ -8,6 +8,11 @@ DISTRIBUTION_BUILD=${BARCONTROL_DISTRIBUTION_BUILD:-0}
 SIGN_IDENTITY=${SIGN_IDENTITY:--}
 CLOUDKIT_PROFILE=${CLOUDKIT_PROFILE:-}
 PRIVATE_BUILD_ENV="$PROJECT_DIR/.signing/build.env"
+if [[ -n "${BARCONTROL_TIMESTAMP_ARG+x}" ]]; then
+    TIMESTAMP_ARG="$BARCONTROL_TIMESTAMP_ARG"
+else
+    TIMESTAMP_ARG="--timestamp"
+fi
 if [[ "$DISTRIBUTION_BUILD" == "1" ]]; then
     # Public builds must not inherit a device-bound Mac Development profile
     # or the optional CloudKit Development entitlement from this machine.
@@ -61,7 +66,7 @@ if [[ -n "$CLOUDKIT_PROFILE" && -f "$CLOUDKIT_PROFILE" && -f "$ENTITLEMENTS_PATH
     /usr/bin/ditto "$CLOUDKIT_PROFILE" "$APP_BUNDLE/Contents/embedded.provisionprofile"
     /usr/bin/codesign --force --deep --options runtime --entitlements "$ENTITLEMENTS_PATH" --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 elif [[ "$DISTRIBUTION_BUILD" == "1" ]]; then
-    /usr/bin/codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+    /usr/bin/codesign --force --deep --options runtime "$TIMESTAMP_ARG" --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 else
     /usr/bin/codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 fi
@@ -71,7 +76,7 @@ fi
 # Swift runtime. Re-sign it separately because sudo rewrites the bundle's
 # top-level signature boundary.
 if [[ "$DISTRIBUTION_BUILD" == "1" ]]; then
-    /usr/bin/codesign --force --options runtime --timestamp \
+    /usr/bin/codesign --force --options runtime "$TIMESTAMP_ARG" \
         --entitlements "$PROJECT_DIR/PowerHelper.entitlements" \
         --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/MacOS/barcontrol-power-helper"
 else
