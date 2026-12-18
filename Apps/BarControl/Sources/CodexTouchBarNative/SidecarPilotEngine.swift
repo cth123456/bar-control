@@ -191,20 +191,7 @@ enum SidecarPilotEngine {
         }
 
         private nonisolated static func readSidecarDisplay() -> Bool {
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
-            task.arguments = ["SPDisplaysDataType", "-json"]
-            let pipe = Pipe()
-            task.standardOutput = pipe
-            do {
-                try task.run()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                task.waitUntilExit()
-                guard task.terminationStatus == 0 else { return false }
-                return String(data: data, encoding: .utf8)?.contains("Sidecar Display") == true
-            } catch {
-                return false
-            }
+            SidecarDisplayProbe.isConnected()
         }
 
         static func isConnected(_ deviceName: String) async -> Bool {

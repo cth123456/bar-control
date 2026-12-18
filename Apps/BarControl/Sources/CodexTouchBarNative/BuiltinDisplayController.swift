@@ -28,7 +28,7 @@ struct BuiltinDisplayRecord: Equatable, Sendable {
     /// Its virtual display session is torn down when this app disables the
     /// MacBook panel, even when Sidecar is currently extended rather than mirrored.
     var isSidecar: Bool {
-        !isBuiltin && vendor == 0x6161_706C && model == 0x6950_6164 // "aapl" / "iPad"
+        !isBuiltin && SidecarDisplayProbe.matches(vendor: vendor, model: model)
     }
 
     var isLitExternal: Bool {

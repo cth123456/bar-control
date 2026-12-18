@@ -1,8 +1,18 @@
 {
   "schema": 1,
   "repository": "cth123456/bar-control",
-  "latest": "0.40.9",
+  "latest": "0.40.14",
   "releases": [
+    {
+      "version": "0.40.14",
+      "name": "更新安装、Touch Bar 与电源体验改进",
+      "published_at": "2026-12-18T11:28:54Z",
+      "url": "https://github.com/cth123456/bar-control/releases/tag/v0.40.14",
+      "notes": "关于页可直接查看版本并一键下载、校验、替换更新；改进 Touch Bar 展开收起与黑屏恢复；自动亮度可分别设置操作时和空闲后百分比；新增数据线插拔通知；完善电源区间、随航连接与后台服务管理。",
+      "asset_url": "https://github.com/cth123456/bar-control/releases/download/v0.40.14/BarControl-0.40.14.zip",
+      "sha256": "",
+      "asset_size": 0
+    },
     {
       "version": "0.40.9",
       "name": "功耗优化与详情切换修复",

@@ -1,7 +1,7 @@
 import Foundation
 import PowerTelemetrySupport
 
-/// MobileDevice sessions are serialized and sampled at most once per 10 seconds.
+/// MobileDevice sessions are serialized and sampled at most once per 30 seconds.
 /// A disconnected/replaced iPad immediately invalidates the cached percentage.
 final class ExternalBatterySampler: @unchecked Sendable {
     static let shared = ExternalBatterySampler()
@@ -20,7 +20,7 @@ final class ExternalBatterySampler: @unchecked Sendable {
             percent = nil
             return nil
         }
-        if serial == target, Date().timeIntervalSince(sampledAt) < 10 { return percent }
+        if serial == target, Date().timeIntervalSince(sampledAt) < 30 { return percent }
         serial = target
         let raw = target.withCString { bcpt_read_external_battery($0) }
         percent = (0...100).contains(raw) ? Int(raw) : nil

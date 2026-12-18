@@ -8,15 +8,9 @@ import base64
 import json
 import os
 import re
-import signal
 import sqlite3
-import subprocess
 import sys
-import tempfile
 import time
-import urllib.parse
-import urllib.error
-import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -60,6 +54,8 @@ MAGPIE_ROUTING_DIR = MAGPIE_DIR / "routing"
 STATE_DB = CODEX_DIR / "state_5.sqlite"
 RUNTIME_FILE = APP_DIR / "runtime.json"
 CONFIG_FILE = APP_DIR / "config.json"
+THREAD_INSPECT_CACHE = APP_DIR / "thread-inspect-cache.json"
+MAGPIE_SNAPSHOT_CACHE = APP_DIR / "magpie-snapshot-cache.json"
 LOG_DIR = APP_DIR / "logs"
 RENDER_DIR = APP_DIR / "render"
 RENDERER = APP_DIR / "codex_touchbar_renderer"
@@ -78,7 +74,7 @@ def read_json(path: Path, default: Any) -> Any:
 
 def write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
+    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(temp, path)
 
@@ -92,7 +88,7 @@ def parse_time(value: str | None) -> float:
         return 0.0
 
 
-def tail_json(path: Path, max_bytes: int = 512 * 1024) -> list[dict[str, Any]]:
+def tail_lines(path: Path, max_bytes: int = 512 * 1024) -> list[bytes]:
     try:
         with path.open("rb") as handle:
             size = handle.seek(0, os.SEEK_END)
@@ -100,12 +96,28 @@ def tail_json(path: Path, max_bytes: int = 512 * 1024) -> list[dict[str, Any]]:
             handle.seek(start)
             if start:
                 handle.readline()
-            lines = handle.read().splitlines()
+            return handle.read().splitlines()
     except OSError:
         return []
 
+
+def _tail_lines_with_end(path: Path, max_bytes: int) -> tuple[list[bytes], int]:
+    try:
+        with path.open("rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            start = max(0, size - max_bytes)
+            handle.seek(start)
+            if start:
+                handle.readline()
+            data = handle.read()
+            return data.splitlines(), handle.tell()
+    except OSError:
+        return [], 0
+
+
+def tail_json(path: Path, max_bytes: int = 512 * 1024) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
-    for line in lines:
+    for line in tail_lines(path, max_bytes=max_bytes):
         try:
             value = json.loads(line)
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -144,29 +156,127 @@ def compact_reply(value: str, limit: int = 180) -> str:
     return " ".join(value.split())[:limit]
 
 
-def inspect_thread(thread: dict[str, Any]) -> dict[str, Any]:
-    rollout = Path(thread["rollout_path"])
-    try:
-        file_size = rollout.stat().st_size
-    except OSError:
-        file_size = 0
-    last_start = 0.0
-    last_end = 0.0
-    last_end_kind = ""
-    latest_reply = ""
-    newest_limits: tuple[float, dict[str, Any]] | None = None
+class ThreadInspectCache:
+    def __init__(self, path: Path | None = None) -> None:
+        self.path = path or THREAD_INSPECT_CACHE
+        self.entries: dict[str, dict[str, Any]] = {}
+        self.loaded = False
+        self.dirty = False
+
+    def load(self) -> None:
+        if self.loaded:
+            return
+        self.loaded = True
+        raw = read_json(self.path, {})
+        if isinstance(raw, dict):
+            self.entries = {
+                str(key): value
+                for key, value in raw.items()
+                if isinstance(value, dict)
+            }
+
+    def save(self) -> None:
+        if not self.dirty:
+            return
+        while len(self.entries) > 48:
+            self.entries.pop(next(iter(self.entries)), None)
+        try:
+            write_json(self.path, self.entries)
+        except OSError:
+            return
+        self.dirty = False
+
+
+_THREAD_CACHE = ThreadInspectCache()
+
+
+def _apply_rollout_lines(state: dict[str, Any], lines: list[bytes]) -> None:
+    last_start = float(state.get("last_start") or 0.0)
+    last_end = float(state.get("last_end") or 0.0)
+    last_end_kind = str(state.get("last_end_kind") or "")
+    latest_reply = str(state.get("latest_reply") or "")
+    limits_at = float(state.get("limits_at") or 0.0)
+    limits = state.get("limits") if isinstance(state.get("limits"), dict) else None
+    for line in lines:
+        try:
+            item = json.loads(line)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "response_item":
+            payload = item.get("payload") or {}
+            if payload.get("type") == "message" and payload.get("role") == "assistant":
+                parts = [
+                    part.get("text", "")
+                    for part in payload.get("content") or []
+                    if isinstance(part, dict) and part.get("type") == "output_text"
+                ]
+                candidate = compact_reply(" ".join(parts))
+                if candidate:
+                    latest_reply = candidate
+        elif item.get("type") == "event_msg":
+            payload = item.get("payload") or {}
+            event_type = payload.get("type")
+            timestamp = parse_time(item.get("timestamp"))
+            if event_type == "task_started":
+                if timestamp >= last_start:
+                    last_start = timestamp
+            elif event_type in {"task_complete", "turn_aborted"}:
+                if timestamp >= last_end:
+                    last_end = timestamp
+                    last_end_kind = event_type
+            elif event_type == "token_count" and isinstance(payload.get("rate_limits"), dict):
+                if limits is None or timestamp >= limits_at:
+                    limits_at = timestamp
+                    limits = payload["rate_limits"]
+    state["last_start"] = last_start
+    state["last_end"] = last_end
+    state["last_end_kind"] = last_end_kind
+    state["latest_reply"] = latest_reply
+    state["limits_at"] = limits_at
+    state["limits"] = limits
+
+
+def _scan_thread_tail(rollout: Path, file_size: int) -> dict[str, Any]:
+    state: dict[str, Any] = {
+        "last_start": 0.0,
+        "last_end": 0.0,
+        "last_end_kind": "",
+        "latest_reply": "",
+        "limits_at": 0.0,
+        "limits": None,
+        "offset": 0,
+    }
 
     # Most turns have a boundary in the last 512 KB. Expand only for a long,
     # currently-running turn so old large sessions stay cheap to inspect.
     for budget in (512 * 1024, 2 * 1024 * 1024, 8 * 1024 * 1024, 16 * 1024 * 1024):
+        lines, end_offset = _tail_lines_with_end(rollout, budget)
+        state["offset"] = end_offset
         last_start = 0.0
         last_end = 0.0
         last_end_kind = ""
         latest_reply = ""
-        for item in tail_json(rollout, max_bytes=budget):
+        found_start = False
+        found_end = False
+        found_reply = False
+        found_limits = False
+        newest_limits: tuple[float, dict[str, Any]] | None = None
+        for line in reversed(lines):
+            try:
+                item = json.loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if not isinstance(item, dict):
+                continue
             if item.get("type") == "response_item":
                 payload = item.get("payload") or {}
-                if payload.get("type") == "message" and payload.get("role") == "assistant":
+                if (
+                    not found_reply
+                    and payload.get("type") == "message"
+                    and payload.get("role") == "assistant"
+                ):
                     parts = [
                         part.get("text", "")
                         for part in payload.get("content") or []
@@ -175,37 +285,128 @@ def inspect_thread(thread: dict[str, Any]) -> dict[str, Any]:
                     candidate = compact_reply(" ".join(parts))
                     if candidate:
                         latest_reply = candidate
-                continue
-            if item.get("type") != "event_msg":
-                continue
-            payload = item.get("payload") or {}
-            event_type = payload.get("type")
-            timestamp = parse_time(item.get("timestamp"))
-            if event_type == "task_started":
-                last_start = max(last_start, timestamp)
-            elif event_type in {"task_complete", "turn_aborted"}:
-                if timestamp >= last_end:
-                    last_end = timestamp
-                    last_end_kind = event_type
-            elif event_type == "token_count" and isinstance(payload.get("rate_limits"), dict):
-                if newest_limits is None or timestamp > newest_limits[0]:
-                    newest_limits = (timestamp, payload["rate_limits"])
+                        found_reply = True
+            elif item.get("type") == "event_msg":
+                payload = item.get("payload") or {}
+                event_type = payload.get("type")
+                timestamp = parse_time(item.get("timestamp"))
+                if event_type == "task_started":
+                    if timestamp > last_start:
+                        last_start = timestamp
+                    found_start = True
+                elif event_type in {"task_complete", "turn_aborted"}:
+                    if timestamp > last_end:
+                        last_end = timestamp
+                        last_end_kind = event_type
+                    found_end = True
+                elif (
+                    event_type == "token_count"
+                    and isinstance(payload.get("rate_limits"), dict)
+                ):
+                    if newest_limits is None or timestamp > newest_limits[0]:
+                        newest_limits = (timestamp, payload["rate_limits"])
+                    found_limits = True
+            if found_start and found_end and found_reply and found_limits:
+                break
+        state.update({
+            "last_start": last_start,
+            "last_end": last_end,
+            "last_end_kind": last_end_kind,
+            "latest_reply": latest_reply,
+            "limits_at": newest_limits[0] if newest_limits else 0.0,
+            "limits": newest_limits[1] if newest_limits else None,
+        })
         if last_start or last_end or file_size <= budget:
             break
+    return state
 
+
+def _thread_result(thread: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    last_start = float(state.get("last_start") or 0.0)
+    last_end = float(state.get("last_end") or 0.0)
+    limits = state.get("limits")
+    newest_limits = (
+        (float(state.get("limits_at") or 0.0), limits)
+        if isinstance(limits, dict)
+        else None
+    )
     active = last_start > last_end and time.time() - last_start < 6 * 60 * 60
     return {
         **thread,
         "active": active,
         "last_start": last_start,
         "last_end": last_end,
-        "last_end_kind": last_end_kind,
-        "latest_reply": latest_reply,
+        "last_end_kind": str(state.get("last_end_kind") or ""),
+        "latest_reply": str(state.get("latest_reply") or ""),
         "limits": newest_limits,
     }
 
 
+def inspect_thread(
+    thread: dict[str, Any],
+    cache: ThreadInspectCache | None = None,
+) -> dict[str, Any]:
+    rollout = Path(thread["rollout_path"])
+    key = str(rollout)
+    store = cache or _THREAD_CACHE
+    store.load()
+    try:
+        stat = rollout.stat()
+    except OSError:
+        if store.entries.pop(key, None) is not None:
+            store.dirty = True
+        return _thread_result(thread, {})
+
+    previous = store.entries.get(key)
+    entry = previous if isinstance(previous, dict) else None
+    offset = int(entry.get("offset") or 0) if entry else 0
+    same_inode = entry is not None and entry.get("inode") == stat.st_ino
+    if (
+        same_inode
+        and stat.st_size == int(entry.get("stat_size") or 0)
+        and stat.st_mtime_ns == int(entry.get("mtime_ns") or 0)
+    ):
+        return _thread_result(thread, entry)
+
+    if same_inode and stat.st_size > offset:
+        try:
+            with rollout.open("rb") as handle:
+                handle.seek(offset)
+                data = handle.read()
+        except OSError:
+            data = b""
+        last_newline = data.rfind(b"\n")
+        updated = dict(entry)
+        new_offset = offset
+        if last_newline >= 0:
+            _apply_rollout_lines(updated, data[: last_newline + 1].splitlines())
+            new_offset = offset + last_newline + 1
+        updated.update({
+            "inode": stat.st_ino,
+            "offset": new_offset,
+            "stat_size": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+        })
+        entry = updated
+    else:
+        scanned = _scan_thread_tail(rollout, stat.st_size)
+        entry = {
+            **scanned,
+            "inode": stat.st_ino,
+            "stat_size": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+        }
+
+    if previous != entry:
+        store.entries.pop(key, None)
+        store.entries[key] = entry
+        store.dirty = True
+    return _thread_result(thread, entry)
+
+
 def process_command(pid: int) -> str:
+    import subprocess
+
     try:
         return subprocess.check_output(
             ["/bin/ps", "-ww", "-p", str(pid), "-o", "command="],
@@ -355,6 +556,9 @@ def extract_provider_usage(response: Any) -> dict[str, Any] | None:
 
 
 def query_provider_usage(provider: dict[str, Any]) -> dict[str, Any] | None:
+    import urllib.parse
+    import urllib.request
+
     try:
         settings = json.loads(provider.get("settings_config") or "{}")
         metadata = json.loads(provider.get("meta") or "{}")
@@ -597,6 +801,9 @@ def record_account_quota(account_id: str, quota: dict[str, Any], now: float) -> 
 
 
 def active_codex_quota(live_auth: dict[str, Any], fallback_limits: Any, now: float) -> dict[str, Any]:
+    import urllib.error
+    import urllib.request
+
     account_id = live_auth.get("account_id")
     if not isinstance(account_id, str):
         return {}
@@ -669,6 +876,8 @@ ZCODE_USAGE_CACHE = Path.home() / "Library" / "Application Support" / "CodexTouc
 
 
 def _http_get_json(url: str, key: str, timeout: float = 6.0):
+    import urllib.request
+
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -829,7 +1038,7 @@ def _magpie_routing_state(
     are skipped so the highlight does not flicker on and off.
     """
     day = datetime.now().astimezone().strftime("%Y-%m-%d")
-    rows = tail_json(MAGPIE_ROUTING_DIR / f"{day}.jsonl", max_bytes=4 * 1024 * 1024)
+    rows = tail_json(MAGPIE_ROUTING_DIR / f"{day}.jsonl", max_bytes=1024 * 1024)
     icons: dict[tuple[str, str], str] = {}
     current: tuple[str, str] | None = None
     for route in reversed(rows):
@@ -877,8 +1086,36 @@ def _magpie_routing_state(
     return current, icons
 
 
+def _file_signature(path: Path) -> list[Any]:
+    try:
+        stat = path.stat()
+        return [str(path), stat.st_size, stat.st_mtime_ns]
+    except OSError:
+        return [str(path), -1, 0]
+
+
+def _magpie_snapshot_signature() -> list[list[Any]]:
+    day = datetime.now().astimezone().strftime("%Y-%m-%d")
+    return [
+        _file_signature(MAGPIE_QUOTAS_FILE),
+        _file_signature(MAGPIE_QUOTA_HISTORY_FILE),
+        _file_signature(MAGPIE_BALANCE_HISTORY_FILE),
+        _file_signature(MAGPIE_PROVIDERS_FILE),
+        _file_signature(MAGPIE_ROUTING_DIR / f"{day}.jsonl"),
+    ]
+
+
 def magpie_snapshot() -> list[dict[str, Any]]:
     """Expose every Magpie account with a current balance or remaining quota."""
+    signature = _magpie_snapshot_signature()
+    cached = read_json(MAGPIE_SNAPSHOT_CACHE, {})
+    if (
+        isinstance(cached, dict)
+        and cached.get("signature") == signature
+        and isinstance(cached.get("accounts"), list)
+    ):
+        return cached["accounts"]
+
     quotas = read_json(MAGPIE_QUOTAS_FILE, {})
     quota_history = read_json(MAGPIE_QUOTA_HISTORY_FILE, {})
     balance_history = read_json(MAGPIE_BALANCE_HISTORY_FILE, {})
@@ -1064,6 +1301,10 @@ def magpie_snapshot() -> list[dict[str, Any]]:
             "latest_at": latest_at, "history": chart_history,
         })
     accounts.sort(key=lambda item: (0 if item["is_current"] else 1, item["client_label"], item["account_label"]))
+    try:
+        write_json(MAGPIE_SNAPSHOT_CACHE, {"signature": signature, "accounts": accounts})
+    except OSError:
+        pass
     return accounts
 
 
@@ -1331,6 +1572,8 @@ def session_widget_payload() -> dict[str, Any]:
 
 
 def open_active_session() -> int:
+    import subprocess
+
     thread = next((item for item in recent_threads() if inspect_thread(item)["active"]), None)
     if not thread:
         return 1
@@ -1342,6 +1585,7 @@ def open_active_session() -> int:
 
 def snapshot() -> dict[str, Any]:
     inspected = [inspect_thread(thread) for thread in recent_threads()]
+    _THREAD_CACHE.save()
     active = [thread for thread in inspected if thread["active"]]
     newest_limits: tuple[float, dict[str, Any]] | None = None
     newest_end: tuple[float, str] = (0.0, "")
@@ -1392,6 +1636,8 @@ def snapshot() -> dict[str, Any]:
 
 
 def self_test() -> None:
+    import tempfile
+
     assert format_window(300) == "5h"
     assert format_window(10080) == "7d"
     assert format_limits({"primary": {"used_percent": 29, "window_minutes": 10080}}) == "7d71%"
@@ -1452,6 +1698,54 @@ def self_test() -> None:
         assert result["active"] is False
         assert result["last_end_kind"] == "task_complete"
         assert result["latest_reply"] == "正在整理最新结果"
+
+        cache = ThreadInspectCache(Path(directory) / "thread-cache.json")
+        live_rollout = Path(directory) / "live.jsonl"
+        started = datetime.now().astimezone().isoformat()
+        live_rollout.write_text(
+            json.dumps({"timestamp": started, "type": "event_msg", "payload": {"type": "task_started"}}) + "\n",
+            encoding="utf-8",
+        )
+        live_thread = {"id": "live", "rollout_path": str(live_rollout), "cwd": directory, "preview": "live"}
+        first = inspect_thread(live_thread, cache=cache)
+        assert first["active"] is True
+        assert first["latest_reply"] == ""
+        with live_rollout.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "timestamp": started,
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "增量回复"}],
+                },
+            }) + "\n")
+        second = inspect_thread(live_thread, cache=cache)
+        assert second["active"] is True
+        assert second["latest_reply"] == "增量回复"
+        with live_rollout.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "timestamp": started,
+                "type": "event_msg",
+                "payload": {"type": "task_complete"},
+            }) + "\n")
+        third = inspect_thread(live_thread, cache=cache)
+        assert third["active"] is False
+        assert third["last_end_kind"] == "task_complete"
+        assert third["latest_reply"] == "增量回复"
+        live_rollout.write_text(
+            json.dumps({
+                "timestamp": "2026-08-09T00:00:00Z",
+                "type": "event_msg",
+                "payload": {"type": "task_complete"},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        rewritten = inspect_thread(live_thread, cache=cache)
+        assert rewritten["active"] is False
+        assert rewritten["latest_reply"] == ""
+        cache.save()
+        assert cache.path.exists()
 
 
 def main() -> int:

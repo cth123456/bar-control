@@ -258,39 +258,59 @@ final class UpdateChecker {
         var releases: [SoftwareRelease] = []
         var failure: String?
 
+        func merge(_ incoming: [SoftwareRelease]) {
+            for item in incoming {
+                if let index = releases.firstIndex(where: { $0.version == item.version }) {
+                    let existing = releases[index]
+                    // 优先保留带安装包、带更新说明的记录；Atom 只提供版本和页面链接。
+                    if (!existing.canInstallInApp && item.canInstallInApp)
+                        || (existing.notes.isEmpty && !item.notes.isEmpty) {
+                        releases[index] = item
+                    }
+                } else {
+                    releases.append(item)
+                }
+            }
+        }
+
         do {
             let (data, status) = try await fetch(Self.manifestURL)
             if status == 200 {
-                releases = (try? Self.decodeManifest(data)) ?? []
+                merge((try? Self.decodeManifest(data)) ?? [])
             }
         } catch {
             failure = "网络不可用"
         }
 
-        if releases.isEmpty, failure == nil {
+        // 即使静态清单已有内容，也读取 Releases Atom：这样清单提交滞后时，
+        // 关于页仍能发现 GitHub 上已经发布的新版本。Atom 不受 GitHub API 限流。
+        if failure == nil {
             do {
                 let (data, status) = try await fetch(Self.releasesAtom)
                 if status == 200 {
-                    releases = (try? Self.decodeAtomFeed(data)) ?? []
-                } else if status != 404 {
+                    merge((try? Self.decodeAtomFeed(data)) ?? [])
+                } else if status != 404, releases.isEmpty {
                     failure = Self.message(for: status)
                 }
             } catch {
-                failure = "网络不可用"
+                if releases.isEmpty { failure = "网络不可用" }
             }
         }
 
-        // 页面订阅也拿不到时才用 API（未登录每小时 60 次，容易限流）。
-        if releases.isEmpty, failure == nil {
+        // 只有没有版本，或最新候选没有安装包时才访问 API，补齐 ZIP 的下载地址和摘要。
+        // 未登录 API 每小时 60 次，因此不能把它作为主更新源。
+        let newestNeedsAsset = releases.max(by: { $0.version < $1.version })
+            .map { $0.version > currentVersion && !$0.canInstallInApp } ?? false
+        if (releases.isEmpty || newestNeedsAsset), failure == nil {
             do {
                 let (data, status) = try await fetch(Self.releasesAPI)
                 if status == 200 {
-                    releases = (try? Self.decodeGitHubReleases(data, allowPrerelease: currentVersion.prerelease != nil)) ?? []
-                } else if status != 404 {
+                    merge((try? Self.decodeGitHubReleases(data, allowPrerelease: currentVersion.prerelease != nil)) ?? [])
+                } else if status != 404, releases.isEmpty {
                     failure = Self.message(for: status)
                 }
             } catch {
-                failure = "网络不可用"
+                if releases.isEmpty { failure = "网络不可用" }
             }
         }
 
@@ -432,7 +452,11 @@ final class UpdateChecker {
             if item.prerelease == true && !allowPrerelease { return nil }
             guard let version = AppVersion(item.tag_name) else { return nil }
             let url = URL(string: item.html_url) ?? releasesPage
-            let asset = item.assets?.first { $0.name.lowercased().hasSuffix(".zip") }
+            let zipAssets = item.assets?.filter { $0.name.lowercased().hasSuffix(".zip") } ?? []
+            // Release 里可能同时有 SidecarPilot 等其它 ZIP；优先选择 Bar Control 自己的安装包。
+            let asset = zipAssets.first {
+                $0.name.localizedCaseInsensitiveContains("BarControl")
+            } ?? zipAssets.first
             let digest = asset?.digest?
                 .replacingOccurrences(of: "sha256:", with: "")
                 .lowercased()

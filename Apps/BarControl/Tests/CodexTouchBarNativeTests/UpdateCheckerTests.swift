@@ -161,6 +161,46 @@ final class UpdateCheckerTests: XCTestCase {
         XCTAssertNotNil(checker.lastCheckAt)
     }
 
+    func testCheckFindsNewerGitHubReleaseWhenStaticManifestLagsBehind() async {
+        let checker = makeChecker { request in
+            let url = request.url?.absoluteString ?? ""
+            if url.contains("raw.githubusercontent.com") {
+                return (200, Data(self.manifestJSON(version: "0.40.9").utf8))
+            }
+            if url.contains("releases.atom") {
+                let xml = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <feed xmlns="http://www.w3.org/2005/Atom">
+                  <entry>
+                    <title>Bar Control 0.40.14</title>
+                    <link rel="alternate" href="https://github.com/example/bar-control/releases/tag/v0.40.14"/>
+                    <updated>2026-12-18T00:00:00Z</updated>
+                  </entry>
+                </feed>
+                """
+                return (200, Data(xml.utf8))
+            }
+            if url.contains("api.github.com") {
+                let json = """
+                [{"tag_name":"v0.40.14","name":"新版本","body":"修复","html_url":"https://example.com/14",
+                  "draft":false,"prerelease":false,"published_at":"2026-12-18T00:00:00Z",
+                  "assets":[{"name":"BarControl-0.40.14.zip","browser_download_url":"https://example.com/14.zip",
+                    "size":123,"digest":"sha256:abcd"}]}]
+                """
+                return (200, Data(json.utf8))
+            }
+            return (404, Data())
+        }
+        let result = await checker.check(force: true)
+        guard case let .available(release) = result.outcome else {
+            return XCTFail("expected newer release, got \(result.outcome)")
+        }
+        XCTAssertEqual(release.versionText, "0.40.14")
+        XCTAssertEqual(release.assetURL?.absoluteString, "https://example.com/14.zip")
+        XCTAssertEqual(release.assetSHA256, "abcd")
+        XCTAssertTrue(release.canInstallInApp)
+    }
+
     func testCheckFallsBackToGitHubReleasesWhenManifestMissing() async {
         let checker = makeChecker { request in
             if request.url?.host == "raw.githubusercontent.com" {
@@ -233,6 +273,43 @@ final class UpdateCheckerTests: XCTestCase {
         let releases = try UpdateChecker.decodeGitHubReleases(Data(json.utf8), allowPrerelease: false)
         XCTAssertEqual(releases.first?.assetURL?.absoluteString, "https://example.com/a.zip")
         XCTAssertEqual(releases.first?.assetSHA256, "00ff")
+    }
+
+    func testGitHubReleasePrefersBarControlZipWhenOtherZipsExist() throws {
+        let json = """
+        [{"tag_name":"v0.42.0","name":"正式版","body":"说明","html_url":"https://example.com/42",
+          "draft":false,"prerelease":false,"published_at":"2026-11-10T12:00:00Z",
+          "assets":[
+            {"name":"SidecarPilot-1.2.5.zip","browser_download_url":"https://example.com/sidecar.zip",
+             "size":10,"digest":null},
+            {"name":"BarControl-0.42.0.zip","browser_download_url":"https://example.com/barcontrol.zip",
+             "size":123,"digest":"sha256:00ff"}
+          ]}]
+        """
+        let releases = try UpdateChecker.decodeGitHubReleases(Data(json.utf8), allowPrerelease: false)
+        XCTAssertEqual(releases.first?.assetURL?.absoluteString, "https://example.com/barcontrol.zip")
+    }
+
+    func testVerifyApplicationIdentityRejectsWrongBundleAndVersion() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("identity-test-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let app = root.appendingPathComponent("Bar Control.app", isDirectory: true)
+        let contents = app.appendingPathComponent("Contents", isDirectory: true)
+        try fm.createDirectory(at: contents, withIntermediateDirectories: true)
+        let plist: [String: Any] = [
+            "CFBundleIdentifier": "local.codex.CodexTouchBarNative",
+            "CFBundleShortVersionString": "0.40.14"
+        ]
+        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try data.write(to: contents.appendingPathComponent("Info.plist"))
+
+        XCTAssertNoThrow(try UpdateInstaller.verifyApplicationIdentity(app, expectedVersion: "0.40.14"))
+        XCTAssertThrowsError(try UpdateInstaller.verifyApplicationIdentity(app, expectedVersion: "0.40.15")) {
+            XCTAssertEqual($0 as? UpdateInstallError, .wrongApplication)
+        }
     }
 
     func testAtomFeedDecoding() throws {

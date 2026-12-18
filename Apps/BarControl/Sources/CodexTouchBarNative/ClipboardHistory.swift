@@ -47,10 +47,17 @@ final class ClipboardHistoryStore {
     private var timer: Timer?
     private var lastChangeCount = -1
     private(set) var isPaused = false
+    private var suspendedForLock = false
 
     func start() {
         guard timer == nil else { return }
+        guard !suspendedForLock, !isPaused else { return }
         captureCurrent()
+        startTimer()
+    }
+
+    private func startTimer() {
+        guard timer == nil else { return }
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.captureCurrent() }
         }
@@ -63,8 +70,30 @@ final class ClipboardHistoryStore {
         timer = nil
     }
 
+    /// 锁屏期间不读取剪贴板，也不保留 0.5 秒一次的唤醒计时器。
+    func suspendForLock() {
+        suspendedForLock = true
+        timer?.invalidate()
+        timer = nil
+    }
+
+    /// 解锁后恢复记录；保留用户手动暂停状态。
+    func resumeAfterUnlock() {
+        suspendedForLock = false
+        guard !isPaused else { return }
+        captureCurrent()
+        startTimer()
+    }
+
     func togglePaused() {
         isPaused.toggle()
+        if isPaused {
+            timer?.invalidate()
+            timer = nil
+        } else if !suspendedForLock {
+            captureCurrent()
+            startTimer()
+        }
         onChange?()
     }
 

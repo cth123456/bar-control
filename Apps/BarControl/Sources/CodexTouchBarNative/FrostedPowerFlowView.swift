@@ -452,7 +452,9 @@ final class PowerFlowPanelView: NSView {
 
     private static func watts(_ value: Double?) -> String {
         guard let value, value.isFinite else { return "-- W" }
-        return String(format: "%.1f W", max(0, value))
+        let clamped = max(0, value)
+        if clamped < 0.0005 { return "0 W" }
+        return String(format: "%.1f W", clamped)
     }
 
     private static func temperature(_ value: Double?) -> String {
@@ -683,6 +685,21 @@ final class FrostedPowerFlowView: NSView {
     private static let outputThresholdWatts = 0.05
     private static let chargingThresholdWatts = 0.25
 
+    private static func finiteNonnegativeWatts(_ value: Double?) -> Double? {
+        guard let value, value.isFinite else { return nil }
+        return max(0, value)
+    }
+
+    /// Keeps an unreadable branch visible without pretending it measured zero.
+    /// The formatter renders a non-finite value as `-- W`.
+    private static func displayWatts(_ value: Double?) -> Double {
+        finiteNonnegativeWatts(value) ?? .nan
+    }
+
+    private static func layoutWatts(_ value: Double?) -> Double {
+        finiteNonnegativeWatts(value) ?? 0
+    }
+
     var metrics = SystemMetrics.unavailable {
         didSet {
             updateLayoutSize()
@@ -726,7 +743,7 @@ final class FrostedPowerFlowView: NSView {
         isAnimating = true
         rendersPreviewAnimation = false
         animationEpoch = CACurrentMediaTime() - animationElapsed
-        let timer = Timer(timeInterval: 1 / 60, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1 / 30, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
                 self.animationFrame += 1
@@ -827,14 +844,20 @@ final class FrostedPowerFlowView: NSView {
         exponent: CGFloat,
         maximumTotalHeight: CGFloat
     ) -> [CGFloat] {
+        guard !watts.isEmpty else { return [] }
         let powers = watts.map { CGFloat(max(0, $0.isFinite ? $0 : 0)) }
-        guard let maximumPower = powers.max(), maximumPower > 0 else {
-            return powers.map { _ in 0 }
-        }
         // A sole child owns the complete outlet. Power ratios only have
         // meaning when this level has siblings competing for cross-section.
         if powers.count == 1 {
             return [max(1, maximumTotalHeight)]
+        }
+        guard let maximumPower = powers.max(), maximumPower > 0 else {
+            // Every sibling measured zero. Keep every branch visible with an
+            // equal share instead of collapsing the whole level to zero width.
+            return Array(
+                repeating: maximumTotalHeight / CGFloat(powers.count),
+                count: powers.count
+            )
         }
         let safeMinimum = min(
             minimum,
@@ -982,9 +1005,8 @@ final class FrostedPowerFlowView: NSView {
         let system = CGFloat(max(0, systemWatts.isFinite ? systemWatts : 0))
         let totalPower = max(0.1, battery + system)
         // A live but low-power battery branch must remain large enough to look
-        // intentional and keep its icon readable. A true zero-watt branch is
-        // removed by `showsBatteryBranch(for:)` instead of being squeezed into
-        // this visual floor.
+        // intentional and keep its icon readable. A zero-watt branch stays in
+        // the graph and uses the same readable floor, labelled `0 W`.
         let minimumBattery: CGFloat = 120
         let minimumSystem = min(
             Design.maximumSystemCardHeight,
@@ -997,6 +1019,12 @@ final class FrostedPowerFlowView: NSView {
             0,
             Design.sourceAttachmentHeight - minimumBattery - minimumSystem
         )
+        guard battery + system > 0.0001 else {
+            return (
+                battery: minimumBattery + remaining / 2,
+                system: minimumSystem + remaining / 2
+            )
+        }
         let batteryHeight = minimumBattery + remaining * battery / totalPower
         let systemHeight = minimumSystem + remaining * system / totalPower
         return (batteryHeight, systemHeight)
@@ -1050,8 +1078,11 @@ final class FrostedPowerFlowView: NSView {
     }
 
     static func showsBatteryBranch(for metrics: SystemMetrics) -> Bool {
+        // Once an adapter is present the second-level split always keeps both
+        // destinations. At the charge limit the battery branch is genuinely
+        // 0 W, so it remains visible and says `0 W` rather than disappearing
+        // and leaving a single beam between the two levels.
         metrics.externalPower
-            && (metrics.batteryWatts ?? 0) > outputThresholdWatts
     }
 
     /// With an underpowered adapter the battery is another source, not a
@@ -1078,22 +1109,40 @@ final class FrostedPowerFlowView: NSView {
         displayedOutputs(for: metrics).map(\.name)
     }
 
-    private static func displayedOutputs(for metrics: SystemMetrics) -> [USBPowerFlow] {
+    static func displayedOutputWatts(for metrics: SystemMetrics) -> [Double] {
+        displayedOutputs(for: metrics).map(\.watts)
+    }
+
+    static func underpoweredInputWatts(
+        batteryPower: Double,
+        chargerPower: Double
+    ) -> [Double] {
+        [layoutWatts(batteryPower), layoutWatts(chargerPower)]
+    }
+
+    /// Displayed second-level branches in source order. An adapter connection
+    /// always exposes both battery and whole-machine branches, even when the
+    /// battery is full and reports exactly 0 W.
+    static func mainBranchWatts(for metrics: SystemMetrics) -> [Double] {
+        var values: [Double] = []
+        if showsBatteryBranch(for: metrics) {
+            values.append(displayWatts(metrics.batteryWatts))
+        }
+        if metrics.externalPower
+            || metrics.systemWatts != nil
+            || metrics.sourceWatts != nil {
+            values.append(displayWatts(metrics.systemWatts ?? metrics.sourceWatts))
+        }
+        return values
+    }
+
+    static func displayedOutputs(for metrics: SystemMetrics) -> [USBPowerFlow] {
         var displayed = Array(
             metrics.usbOutputs
-                .filter { $0.watts > outputThresholdWatts }
+                .filter { $0.watts.isFinite && $0.watts > outputThresholdWatts }
                 .prefix(3)
         )
-        func appendInternal(
-            name: String,
-            watts: Double?,
-            index: Int,
-            minimumWatts: Double = outputThresholdWatts
-        ) {
-            guard displayed.count < 3,
-                  let watts,
-                  watts.isFinite,
-                  watts >= minimumWatts else { return }
+        func appendBranch(name: String, watts: Double, index: Int) {
             displayed.append(USBPowerFlow(
                 portIndex: index,
                 name: name,
@@ -1102,24 +1151,67 @@ final class FrostedPowerFlowView: NSView {
                 current: nil
             ))
         }
-        appendInternal(name: "CPU", watts: metrics.cpuWatts, index: -100)
-        appendInternal(name: "GPU", watts: metrics.gpuWatts, index: -101)
 
         // A process consumes power through CPU, GPU, memory, and other
         // hardware. It belongs in a future drill-down, not beside those rails.
         // The current peer-level remainder is measured by subtraction from the
         // whole-machine total rather than guessed from process billing.
-        let wholeMachineWatts = max(0, metrics.systemWatts ?? metrics.sourceWatts ?? 0)
+        let wholeMachineWatts = finiteNonnegativeWatts(metrics.systemWatts ?? metrics.sourceWatts)
         let externalWatts = metrics.usbOutputs.reduce(0) { partial, output in
             partial + max(0, output.watts.isFinite ? output.watts : 0)
         }
-        let cpuWatts = max(0, metrics.cpuWatts?.isFinite == true ? metrics.cpuWatts ?? 0 : 0)
-        let gpuWatts = max(0, metrics.gpuWatts?.isFinite == true ? metrics.gpuWatts ?? 0 : 0)
-        let otherHardwareWatts = max(
-            0,
-            wholeMachineWatts - externalWatts - cpuWatts - gpuWatts
-        )
-        appendInternal(name: "其他硬件", watts: otherHardwareWatts, index: -102)
+        let cpuWatts = finiteNonnegativeWatts(metrics.cpuWatts)
+        let gpuWatts = finiteNonnegativeWatts(metrics.gpuWatts)
+        let otherHardwareWatts = wholeMachineWatts.map { whole in
+            max(0, whole - externalWatts - (cpuWatts ?? 0) - (gpuWatts ?? 0))
+        }
+        let internalCandidates: [(name: String, watts: Double?, index: Int)] = [
+            ("CPU", cpuWatts, -100),
+            ("GPU", gpuWatts, -101),
+            ("其他硬件", otherHardwareWatts, -102)
+        ]
+        func canonicalOrder(_ name: String) -> Int {
+            internalCandidates.firstIndex { $0.name == name } ?? .max
+        }
+
+        if displayed.isEmpty {
+            // Keep the compact layout when no output has data at all. Once at
+            // least one measured output exists, never let its level collapse
+            // to a single beam: retain zero-valued siblings, and if only one
+            // sibling is readable add a truthful `-- W` companion.
+            var selected = internalCandidates.filter { $0.watts != nil }
+            if selected.count == 1,
+               let companion = internalCandidates.first(where: { candidate in
+                   !selected.contains { $0.name == candidate.name }
+               }) {
+                selected.append(companion)
+                selected.sort { canonicalOrder($0.name) < canonicalOrder($1.name) }
+            }
+            for candidate in selected.prefix(3) {
+                appendBranch(
+                    name: candidate.name,
+                    watts: candidate.watts ?? .nan,
+                    index: candidate.index
+                )
+            }
+        } else {
+            for candidate in internalCandidates where displayed.count < 3 {
+                guard let watts = candidate.watts else { continue }
+                appendBranch(name: candidate.name, watts: watts, index: candidate.index)
+            }
+            if displayed.count < 2 {
+                for candidate in internalCandidates where displayed.count < 2 {
+                    guard !displayed.contains(where: { $0.name == candidate.name }) else {
+                        continue
+                    }
+                    appendBranch(
+                        name: candidate.name,
+                        watts: candidate.watts ?? .nan,
+                        index: candidate.index
+                    )
+                }
+            }
+        }
         return displayed
     }
 
@@ -1170,13 +1262,18 @@ final class FrostedPowerFlowView: NSView {
     private func drawGraph() {
         let batterySignedPower = metrics.batteryWatts
         let batteryMagnitude = batterySignedPower.map(abs)
+        let batteryChargePower = Self.finiteNonnegativeWatts(batterySignedPower)
         let showsBattery = Self.showsBatteryBranch(for: metrics)
-        let systemPower = positive(metrics.systemWatts ?? metrics.sourceWatts)
+        let systemRawPower = metrics.systemWatts ?? metrics.sourceWatts
+        let systemPower = Self.finiteNonnegativeWatts(systemRawPower)
+        let positiveSystemPower = positive(systemRawPower)
         let outputs = Self.displayedOutputs(for: metrics)
-        if Self.showsBatteryInput(for: metrics), let systemPower {
+        if Self.showsBatteryInput(for: metrics), let systemPower = positiveSystemPower {
+            let chargerPower = Self.finiteNonnegativeWatts(metrics.inputWatts)
+                ?? max(0, systemPower - (batteryMagnitude ?? 0))
             drawUnderpoweredGraph(
                 batteryPower: batteryMagnitude ?? 0,
-                chargerPower: positive(metrics.inputWatts) ?? max(0, systemPower - (batteryMagnitude ?? 0)),
+                chargerPower: chargerPower,
                 systemPower: systemPower,
                 outputs: outputs
             )
@@ -1184,7 +1281,7 @@ final class FrostedPowerFlowView: NSView {
         }
         if outputs.isEmpty {
             drawCompactGraph(
-                batteryMagnitude: batteryMagnitude,
+                batteryMagnitude: batteryChargePower,
                 showsBattery: showsBattery,
                 systemPower: systemPower
             )
@@ -1193,7 +1290,7 @@ final class FrostedPowerFlowView: NSView {
         let slots = outputSlots(for: outputs.count)
 
         let mainLayouts = mainRibbonLayouts(
-            batteryMagnitude: batteryMagnitude,
+            batteryMagnitude: batteryChargePower,
             showsBattery: showsBattery,
             systemPower: systemPower,
             minimumSystemHeight: Self.requiredSystemCardHeight(
@@ -1212,7 +1309,7 @@ final class FrostedPowerFlowView: NSView {
                     ? Self.color(0x83C596)
                     : Self.color(0x6A9FE5),
                 reversesFlow: false,
-                animationPower: isBattery ? batteryMagnitude : nil,
+                animationPower: isBattery ? batteryChargePower : nil,
                 crossSection: max(layout.startWidth, layout.endWidth),
                 clippedTo: layout.path
             )
@@ -1335,18 +1432,20 @@ final class FrostedPowerFlowView: NSView {
         showsBattery: Bool,
         systemPower: Double?
     ) -> [MainRibbonLayout] {
-        var specs: [(MainBranchKind, Double)] = []
+        var specs: [(MainBranchKind, displayWatts: Double, layoutWatts: Double)] = []
         if showsBattery {
-            specs.append((.battery, max(0, batteryMagnitude ?? 0)))
+            let value = Self.displayWatts(batteryMagnitude)
+            specs.append((.battery, value, Self.layoutWatts(value)))
         }
-        if let systemPower {
-            specs.append((.system, max(0, systemPower)))
+        if showsBattery || systemPower != nil {
+            let value = Self.displayWatts(systemPower)
+            specs.append((.system, value, Self.layoutWatts(value)))
         }
         guard !specs.isEmpty else { return [] }
 
         let totalAttachmentHeight: CGFloat = 394
         let heights = Self.linkedCardHeights(
-            for: specs.map { $0.1 },
+            for: specs.map(\.layoutWatts),
             totalHeight: totalAttachmentHeight,
             minimumHeight: 72
         )
@@ -1384,7 +1483,7 @@ final class FrostedPowerFlowView: NSView {
             )
             layouts.append(MainRibbonLayout(
                 kind: kind,
-                watts: specs[index].1,
+                watts: specs[index].displayWatts,
                 cardRect: cardRect,
                 start: start,
                 end: end,
@@ -1521,10 +1620,17 @@ final class FrostedPowerFlowView: NSView {
         chargerPower: Double,
         systemCardRect: NSRect
     ) -> [InputRibbonLayout] {
-        var specs: [(InputBranchKind, Double)] = [(.battery, max(0, batteryPower))]
-        if chargerPower > Self.outputThresholdWatts {
-            specs.append((.charger, chargerPower))
-        }
+        // Both source branches remain present in an underpowered graph even
+        // when one side is at 0 W, so the input level never collapses to a
+        // single beam.
+        let inputWatts = Self.underpoweredInputWatts(
+            batteryPower: batteryPower,
+            chargerPower: chargerPower
+        )
+        let specs: [(InputBranchKind, Double)] = [
+            (.battery, inputWatts[0]),
+            (.charger, inputWatts[1])
+        ]
         let totalHeight: CGFloat = usesCompactLayout ? 394 : 456
         let heights = Self.linkedCardHeights(
             for: specs.map { $0.1 },
@@ -2387,8 +2493,11 @@ final class FrostedPowerFlowView: NSView {
         systemPower: Double?,
         minimumSystemHeight: CGFloat
     ) -> [MainRibbonLayout] {
-        let batteryPower = showsBattery ? max(0, batteryMagnitude ?? 0) : 0
-        let system = max(0, systemPower ?? 0)
+        let batteryDisplayWatts = Self.displayWatts(showsBattery ? batteryMagnitude : nil)
+        let hasSystemBranch = showsBattery || systemPower != nil
+        let systemDisplayWatts = Self.displayWatts(systemPower)
+        let batteryPower = Self.layoutWatts(batteryDisplayWatts)
+        let system = Self.layoutWatts(systemDisplayWatts)
         let heights = showsBattery
             ? Self.secondLevelCardHeights(
                 batteryWatts: batteryPower,
@@ -2396,19 +2505,29 @@ final class FrostedPowerFlowView: NSView {
                 minimumSystemHeight: minimumSystemHeight
             )
             : (battery: 0, system: Design.sourceAttachmentHeight)
-        var specs: [(MainBranchKind, Double, NSRect)] = []
+        var specs: [(MainBranchKind, Double, Double, NSRect)] = []
         if showsBattery {
-            specs.append((.battery, batteryPower, svgRect(570, 49, 146, heights.battery)))
+            specs.append((
+                .battery,
+                batteryDisplayWatts,
+                batteryPower,
+                svgRect(570, 49, 146, heights.battery)
+            ))
         }
-        if systemPower != nil {
-            specs.append((.system, system, svgRect(570, 555 - heights.system, 146, heights.system)))
+        if hasSystemBranch {
+            specs.append((
+                .system,
+                systemDisplayWatts,
+                system,
+                svgRect(570, 555 - heights.system, 146, heights.system)
+            ))
         }
         guard !specs.isEmpty else { return [] }
 
         // First-to-second-level ribbons follow the same hard rule as the
         // fan-out: source edge, curved body, destination edge, and destination
         // card all use one identical cross-section.
-        let startWidths = specs.map { $0.2.height }
+        let startWidths = specs.map { $0.3.height }
 
         var designCursorY = Design.sourceAttachmentCenterY
             - startWidths.reduce(0, +) / 2
@@ -2417,7 +2536,7 @@ final class FrostedPowerFlowView: NSView {
             let startWidth = startWidths[index]
             let startDesignY = designCursorY + startWidth / 2
             designCursorY += startWidth
-            let cardRect = specs[index].2
+            let cardRect = specs[index].3
             let endDesignY = activeCanvas.height - cardRect.midY
             let endWidth = startWidth
             let start = svgPoint(190, startDesignY)
@@ -4685,23 +4804,29 @@ final class FrostedPowerFlowView: NSView {
         NSGraphicsContext.restoreGraphicsState()
     }
 
-    private func watts(_ value: Double?) -> String {
+    func watts(_ value: Double?) -> String {
         guard let value, value.isFinite else { return "-- W" }
-        if value >= 100 { return String(format: "%.0f W", value) }
-        if value >= 10 { return String(format: "%.1f W", value) }
-        if value > 0, value < 0.1 { return String(format: "%.3f W", value) }
-        return String(format: "%.2f W", value)
+        let clamped = max(0, value)
+        if clamped < 0.0005 { return "0 W" }
+        if clamped >= 100 { return String(format: "%.0f W", clamped) }
+        if clamped >= 10 { return String(format: "%.1f W", clamped) }
+        if clamped < 0.1 { return String(format: "%.3f W", clamped) }
+        return String(format: "%.2f W", clamped)
     }
 
     private func compactWatts(_ value: Double?) -> String {
         guard let value, value.isFinite else { return "-- W" }
-        if value >= 10 { return String(format: "%.0f W", value) }
-        return String(format: "%.1f W", value)
+        let clamped = max(0, value)
+        if clamped < 0.0005 { return "0 W" }
+        if clamped >= 10 { return String(format: "%.0f W", clamped) }
+        return String(format: "%.1f W", clamped)
     }
 
     private func compactBranchWatts(_ value: Double?) -> String {
         guard let value, value.isFinite else { return "-- W" }
-        return String(format: "%.2f W", value)
+        let clamped = max(0, value)
+        if clamped < 0.0005 { return "0 W" }
+        return String(format: "%.2f W", clamped)
     }
 
     private func drawText(

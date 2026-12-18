@@ -360,6 +360,24 @@ final class WindowToggleSwitch: NSView {
     }
 }
 
+final class SettingsHierarchyConnectorView: NSView {
+    override var isFlipped: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath()
+        path.lineWidth = 1.5
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+        let x: CGFloat = 1
+        let cornerY = bounds.height - 1
+        path.move(to: NSPoint(x: x, y: 0))
+        path.line(to: NSPoint(x: x, y: cornerY))
+        path.line(to: NSPoint(x: bounds.width, y: cornerY))
+        NSColor.separatorColor.withAlphaComponent(0.9).setStroke()
+        path.stroke()
+    }
+}
+
 final class WindowActionRow: NSView {
     private let title: String
     private let subtitle: String

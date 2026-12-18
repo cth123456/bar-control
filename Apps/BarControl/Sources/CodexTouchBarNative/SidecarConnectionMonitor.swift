@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import Darwin
 
 /// 只读取系统当前连接，不启动随航管家，也不执行连接、断开或通用控制修复。
@@ -8,8 +9,9 @@ enum SidecarConnectionMonitor {
     private static var refreshing = false
     private static var lastRefresh = Date.distantPast
 
-    static func refreshIfNeeded(onUpdate: @escaping @MainActor () -> Void) {
-        guard !refreshing, Date().timeIntervalSince(lastRefresh) >= 5 else { return }
+    static func refreshIfNeeded(maxAge: TimeInterval = 5,
+                                onUpdate: @escaping @MainActor () -> Void) {
+        guard !refreshing, Date().timeIntervalSince(lastRefresh) >= maxAge else { return }
         refreshing = true
         Task {
             let names = await Task.detached(priority: .utility) { SidecarConnectionReader.read() }.value
@@ -65,6 +67,38 @@ enum SidecarConnectionReader {
     }
 
     static var displayIsConnected: Bool {
+        SidecarDisplayProbe.isConnected()
+    }
+}
+
+enum SidecarDisplayProbe {
+    static func matches(vendor: UInt32, model: UInt32) -> Bool {
+        vendor == 0x6161_706C && model == 0x6950_6164 // "aapl" / "iPad"
+    }
+
+    static func isConnected() -> Bool {
+        var storage = [CGDirectDisplayID](repeating: 0, count: 32)
+        var count: UInt32 = 0
+        let result = CGGetOnlineDisplayList(32, &storage, &count)
+        if result == .success {
+            let online = storage.prefix(Int(min(count, 32)))
+            if online.contains(where: { id in
+                CGDisplayIsBuiltin(id) == 0
+                    && matches(
+                        vendor: CGDisplayVendorNumber(id),
+                        model: CGDisplayModelNumber(id)
+                    )
+            }) {
+                return true
+            }
+            if !online.isEmpty {
+                return false
+            }
+        }
+        return legacySystemProfilerIsConnected()
+    }
+
+    private static func legacySystemProfilerIsConnected() -> Bool {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
         task.arguments = ["SPDisplaysDataType", "-json"]

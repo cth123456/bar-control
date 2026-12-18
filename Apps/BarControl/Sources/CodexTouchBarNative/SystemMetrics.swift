@@ -366,17 +366,43 @@ struct SystemMetrics: Equatable, Sendable {
         }
         return batteryWatts.map { abs($0) } ?? systemWatts
     }
+
+    func preservingDiagnostics(from previous: SystemMetrics) -> SystemMetrics {
+        SystemMetrics(
+            externalPower: externalPower,
+            adapterLimitWatts: adapterLimitWatts,
+            inputWatts: inputWatts,
+            inputVoltage: inputVoltage,
+            inputCurrent: inputCurrent,
+            systemWatts: systemWatts,
+            batteryWatts: batteryWatts,
+            batteryPercent: batteryPercent,
+            batteryTemperature: batteryTemperature ?? previous.batteryTemperature,
+            memoryPercent: memoryPercent ?? previous.memoryPercent,
+            gpuPercent: gpuPercent ?? previous.gpuPercent,
+            usbOutputs: usbOutputs,
+            cpuWatts: cpuWatts ?? previous.cpuWatts,
+            gpuWatts: gpuWatts ?? previous.gpuWatts,
+            processPower: processPower.isEmpty ? previous.processPower : processPower,
+            fanRPMs: fanRPMs.isEmpty ? previous.fanRPMs : fanRPMs,
+            gpuTemperature: gpuTemperature ?? previous.gpuTemperature,
+            externalBatteryPercent: externalBatteryPercent,
+            batteryIsCharging: batteryIsCharging
+        )
+    }
 }
 
 enum SystemMetricsReader {
-    static func fetch() async -> SystemMetrics {
-        await Task.detached(priority: .utility) { read() }.value
+    static func fetch(includeDiagnostics: Bool = true) async -> SystemMetrics {
+        await Task.detached(priority: .utility) {
+            read(includeDiagnostics: includeDiagnostics)
+        }.value
     }
 
-    static func read() -> SystemMetrics {
+    static func read(includeDiagnostics: Bool = true) -> SystemMetrics {
         let battery = registryProperties(className: "AppleSmartBattery")
         let pack = registryProperties(className: "AppleSmartBatteryPack")
-        let gpu = registryProperties(className: "AGXAccelerator")
+        let gpu = includeDiagnostics ? registryProperties(className: "AGXAccelerator") : [:]
 
         let telemetry = dictionary(battery["PowerTelemetryData"])
         let distribution = dictionary(battery["PowerDistribution"])
@@ -411,16 +437,17 @@ enum SystemMetricsReader {
             return raw > 200 ? raw / 10 - 273.15 : raw / 10
         }
 
-        let performance = dictionary(gpu["PerformanceStatistics"])
-        let gpuPercent = gpuUsagePercent(performance)
-        let hardwarePower = PowerTelemetrySampler.shared.read()
-        let fanRPMs = readFanRPMs()
-        let gpuTemperature = readGPUTemperature()
+        let gpuPercent = includeDiagnostics
+            ? gpuUsagePercent(dictionary(gpu["PerformanceStatistics"]))
+            : nil
+        let hardwarePower = includeDiagnostics ? PowerTelemetrySampler.shared.read() : .unavailable
+        let fanRPMs = includeDiagnostics ? readFanRPMs() : []
+        let gpuTemperature = includeDiagnostics ? readGPUTemperature() : nil
         let devices = usbDevices()
         let iPads = devices.filter { $0.name.lowercased().contains("ipad") }
         let registryBatteryPercent = iPads.count == 1 ? iPads.first?.batteryPercent : nil
-        let externalBatteryPercent = ExternalBatterySampler.shared.read(devices: devices)
-            ?? registryBatteryPercent
+        let externalBatteryPercent = registryBatteryPercent
+            ?? ExternalBatterySampler.shared.read(devices: devices)
 
         return SystemMetrics(
             externalPower: externalPower,
@@ -432,7 +459,7 @@ enum SystemMetricsReader {
             batteryWatts: batteryWatts,
             batteryPercent: number(battery["CurrentCapacity"]).map { Int($0.rounded()) },
             batteryTemperature: temperature,
-            memoryPercent: memoryUsagePercent(),
+            memoryPercent: includeDiagnostics ? memoryUsagePercent() : nil,
             gpuPercent: gpuPercent,
             usbOutputs: decodePowerOutputs(
                 raw: battery["PowerOutDetails"],
@@ -749,6 +776,7 @@ final class PowerRunnerButton: NSButton {
     private(set) var animationFrame = 0
     private(set) var style: PowerRunnerStyle
     var frameCount: Int { frames.count }
+    var shouldAnimate: (() -> Bool)?
     private var frames: [NSImage] = []
     private var animationTimer: Timer?
 
@@ -778,7 +806,7 @@ final class PowerRunnerButton: NSButton {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        window == nil ? stopAnimating() : startAnimating()
+        window == nil ? stopAnimating() : updateAnimationState()
     }
 
     /// 触摸/点击时通知外部（用于 Touch Bar 自动提亮）。
@@ -795,9 +823,19 @@ final class PowerRunnerButton: NSButton {
     }
 
     func startAnimating() {
-        guard animationTimer == nil, frames.count > 1 else { return }
+        guard animationTimer == nil,
+              frames.count > 1,
+              shouldAnimate?() ?? true else { return }
         isAnimating = true
         scheduleTimer()
+    }
+
+    func updateAnimationState() {
+        guard window != nil, shouldAnimate?() ?? true else {
+            stopAnimating()
+            return
+        }
+        startAnimating()
     }
 
     func stopAnimating() {
@@ -826,6 +864,10 @@ final class PowerRunnerButton: NSButton {
     }
 
     private func tick() {
+        guard window != nil, shouldAnimate?() ?? true else {
+            stopAnimating()
+            return
+        }
         animationFrame += 1
         image = frames[animationFrame % frames.count]
     }

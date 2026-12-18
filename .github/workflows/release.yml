@@ -1,0 +1,182 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的现有 v* 标签'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  preflight:
+    runs-on: macos-15
+    outputs:
+      enabled: ${{ steps.credentials.outputs.enabled }}
+    steps:
+      - name: Check release credentials
+        id: credentials
+        env:
+          BARCONTROL_CERT_P12_BASE64: ${{ secrets.BARCONTROL_CERT_P12_BASE64 }}
+          BARCONTROL_CERT_PASSWORD: ${{ secrets.BARCONTROL_CERT_PASSWORD }}
+          BARCONTROL_APPLE_ID: ${{ secrets.BARCONTROL_APPLE_ID }}
+          BARCONTROL_TEAM_ID: ${{ secrets.BARCONTROL_TEAM_ID }}
+          BARCONTROL_APP_SPECIFIC_PASSWORD: ${{ secrets.BARCONTROL_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in BARCONTROL_CERT_P12_BASE64 BARCONTROL_CERT_PASSWORD \
+            BARCONTROL_APPLE_ID BARCONTROL_TEAM_ID BARCONTROL_APP_SPECIFIC_PASSWORD; do
+            if [[ -z "$(printenv "$name" || true)" ]]; then
+              missing+=("$name")
+            fi
+          done
+          if [[ ${#missing[@]} -eq 0 ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::未配置 Apple 发布凭据（缺少 ${missing[*]}），跳过自动 Release。可使用本机 Apps/BarControl/scripts/publish-release.sh 发布。"
+          fi
+
+  release:
+    needs: preflight
+    if: needs.preflight.outputs.enabled == 'true'
+    runs-on: macos-15
+    steps:
+      - name: Checkout tagged source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Check public tree
+        run: ./scripts/check-public-tree.command
+
+      - name: Check tag and release notes
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          test "${RELEASE_TAG#v}" = "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Apps/BarControl/Info.plist)"
+          test -f "Apps/BarControl/docs/release-notes/${RELEASE_TAG#v}.md"
+
+      - name: Import Developer ID certificate
+        env:
+          BARCONTROL_CERT_P12_BASE64: ${{ secrets.BARCONTROL_CERT_P12_BASE64 }}
+          BARCONTROL_CERT_PASSWORD: ${{ secrets.BARCONTROL_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$BARCONTROL_CERT_P12_BASE64"
+          test -n "$BARCONTROL_CERT_PASSWORD"
+          KEYCHAIN="$RUNNER_TEMP/barcontrol-build.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          echo "BARCONTROL_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+          echo "BARCONTROL_KEYCHAIN_PASSWORD=$KEYCHAIN_PASSWORD" >> "$GITHUB_ENV"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          echo "$BARCONTROL_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/barcontrol.p12"
+          security import "$RUNNER_TEMP/barcontrol.p12" -k "$KEYCHAIN" -P "$BARCONTROL_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+
+      - name: Configure Apple notarization
+        env:
+          APPLE_ID: ${{ secrets.BARCONTROL_APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.BARCONTROL_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.BARCONTROL_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$APPLE_ID"
+          test -n "$APPLE_TEAM_ID"
+          test -n "$APPLE_APP_SPECIFIC_PASSWORD"
+          security unlock-keychain -p "$BARCONTROL_KEYCHAIN_PASSWORD" "$BARCONTROL_KEYCHAIN"
+          xcrun notarytool store-credentials barcontrol-notary \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+            --keychain "$BARCONTROL_KEYCHAIN"
+
+      - name: Build, notarize and staple installers
+        working-directory: Apps/BarControl
+        env:
+          BARCONTROL_NOTARY_PROFILE: barcontrol-notary
+        run: ./scripts/build-public-release.command
+
+      - name: Publish GitHub Release with DMG and ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        working-directory: Apps/BarControl
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          if gh release view "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              "dist/BarControl-$VERSION.dmg" \
+              "dist/BarControl-$VERSION.zip" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              "dist/BarControl-$VERSION.dmg" \
+              "dist/BarControl-$VERSION.zip" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Bar Control $VERSION" \
+              --notes-file "docs/release-notes/$VERSION.md" \
+              --verify-tag
+          fi
+
+      # 旧版客户端（例如 0.40.9）只读静态 updates.json，不会合并 Releases Atom。
+      # 因此 Release 发布成功后必须同步更新 main 上的清单，否则旧用户看不到新版本。
+      - name: Update in-app update manifest on main
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        working-directory: Apps/BarControl
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          ZIP="dist/BarControl-$VERSION.zip"
+          SHA256=$(/usr/bin/shasum -a 256 "$ZIP" | /usr/bin/awk '{print $1}')
+          SIZE=$(/usr/bin/stat -f%z "$ZIP")
+          NOTES=$(cat "docs/release-notes/$VERSION.md")
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git checkout main
+          git pull --ff-only origin main
+          VERSION="$VERSION" SHA256="$SHA256" SIZE="$SIZE" NOTES="$NOTES" python3 - <<'PY'
+          import json, os, datetime
+          version = os.environ["VERSION"]
+          path = "docs/updates.json"
+          with open(path, encoding="utf-8") as handle:
+              data = json.load(handle)
+          entry = {
+              "version": version,
+              "name": f"Bar Control {version}",
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "url": f"https://github.com/{os.environ.get('GITHUB_REPOSITORY', 'cth123456/bar-control')}/releases/tag/v{version}",
+              "notes": os.environ["NOTES"],
+              "asset_url": f"https://github.com/{os.environ.get('GITHUB_REPOSITORY', 'cth123456/bar-control')}/releases/download/v{version}/BarControl-{version}.zip",
+              "sha256": os.environ["SHA256"],
+              "asset_size": int(os.environ["SIZE"]),
+          }
+          data["latest"] = version
+          releases = [r for r in data.get("releases", []) if r.get("version") != version]
+          releases.insert(0, entry)
+          data["releases"] = releases
+          with open(path, "w", encoding="utf-8") as handle:
+              json.dump(data, handle, ensure_ascii=False, indent=2)
+              handle.write("\n")
+          PY
+          git add docs/updates.json
+          if ! git diff --cached --quiet; then
+            git commit -m "docs: update update manifest for $VERSION"
+            git push origin main
+          fi

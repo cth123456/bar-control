@@ -17,6 +17,16 @@ final class UpdatePromptWindowController: NSObject, NSWindowDelegate {
     var isVisible: Bool { panel?.isVisible == true }
 
     func show(release: SoftwareRelease, currentVersion: String, build: String) {
+        present(release: release, currentVersion: currentVersion, build: build, autoInstall: false)
+    }
+
+    /// 关于页点「立即更新」时直接开始下载替换，不再要求二次确认。
+    func beginInstall(release: SoftwareRelease, currentVersion: String, build: String) {
+        present(release: release, currentVersion: currentVersion, build: build, autoInstall: true)
+    }
+
+    private func present(release: SoftwareRelease, currentVersion: String, build: String,
+                         autoInstall: Bool) {
         self.release = release
         UpdateChecker.shared.markPrompted(release)
 
@@ -31,6 +41,9 @@ final class UpdatePromptWindowController: NSObject, NSWindowDelegate {
         panel.orderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
         AppLog.write("update prompt shown version=\(release.versionText)")
+        if autoInstall {
+            startInstall(release)
+        }
     }
 
     func close() {
@@ -174,6 +187,7 @@ final class UpdatePromptWindowController: NSObject, NSWindowDelegate {
     }
 
     private func startInstall(_ release: SoftwareRelease) {
+        guard !UpdateInstaller.shared.isInstalling else { return }
         setInstalling(true)
         hintLabel?.stringValue = "正在准备更新…"
         Task { [weak self] in
@@ -191,7 +205,7 @@ final class UpdatePromptWindowController: NSObject, NSWindowDelegate {
                 let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 self.hintLabel?.stringValue = message
                 self.setInstalling(false)
-                self.primaryButton?.title = "前往下载"
+                self.primaryButton?.title = "重试更新"
                 AppLog.write("update install failed: \(message)")
             }
         }

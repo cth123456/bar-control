@@ -434,6 +434,7 @@ final class InterfaceDetailWindowController: NSObject, NSWindowDelegate {
     static let shared = InterfaceDetailWindowController()
 
     private var window: NSWindow?
+    var isVisible: Bool { window?.isVisible == true }
 
     func show(specs: InterfaceSpecs, metrics: SystemMetrics) {
         let content = makeScrollableContent(specs: specs, metrics: metrics)

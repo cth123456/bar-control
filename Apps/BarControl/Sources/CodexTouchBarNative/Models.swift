@@ -209,3 +209,21 @@ struct CodexStatusClient: Sendable {
         }.value
     }
 }
+
+enum CodexStatusRefreshPolicy {
+    static let menuOpenInterval: TimeInterval = 5
+    static let activeInterval: TimeInterval = 5
+    static let idleInterval: TimeInterval = 20
+    static let lockedActiveInterval: TimeInterval = 30
+    static let lockedIdleInterval: TimeInterval = 60
+
+    static func interval(
+        active: Bool,
+        menuOpen: Bool,
+        screenLocked: Bool
+    ) -> TimeInterval {
+        if menuOpen { return menuOpenInterval }
+        if active { return screenLocked ? lockedActiveInterval : activeInterval }
+        return screenLocked ? lockedIdleInterval : idleInterval
+    }
+}

@@ -1,7 +1,23 @@
 import AppKit
 
 @MainActor
+private enum IconImageCache {
+    static let images = NSCache<NSString, NSImage>()
+}
+
+@MainActor
 func platformIcon(_ clientID: String) -> NSImage? {
+    let cacheKey = "platform|\(clientID)" as NSString
+    if let cached = IconImageCache.images.object(forKey: cacheKey) {
+        return cached
+    }
+    guard let image = loadPlatformIcon(clientID) else { return nil }
+    IconImageCache.images.setObject(image, forKey: cacheKey)
+    return image
+}
+
+@MainActor
+private func loadPlatformIcon(_ clientID: String) -> NSImage? {
     let bundleIDs: [String]
     let appNames: [String]
     let fallbackSymbol: String
@@ -75,6 +91,22 @@ func platformIcon(_ clientID: String) -> NSImage? {
 
 @MainActor
 func accountIcon(_ iconID: String?, fallbackClientID: String) -> NSImage? {
+    if let iconID, iconID.hasPrefix("file:") {
+        return loadAccountIcon(iconID, fallbackClientID: fallbackClientID)
+    }
+    let cacheKey = "account|\(iconID ?? "")|\(fallbackClientID)" as NSString
+    if let cached = IconImageCache.images.object(forKey: cacheKey) {
+        return cached
+    }
+    guard let image = loadAccountIcon(iconID, fallbackClientID: fallbackClientID) else {
+        return nil
+    }
+    IconImageCache.images.setObject(image, forKey: cacheKey)
+    return image
+}
+
+@MainActor
+private func loadAccountIcon(_ iconID: String?, fallbackClientID: String) -> NSImage? {
     let magpieIconNames = [
         "codex-color", "zcode", "workbuddy-color", "geminicli-color",
         "volcengine-color", "wenxin-color", "openrouter"
@@ -419,6 +451,7 @@ final class AIActivityMarkView: NSView {
             refreshState()
         }
     }
+    var shouldAnimate: (() -> Bool)?
     private var phase: CGFloat = 0
     private var animationTimer: Timer?
     private static var badgeTextSizes: [String: NSSize] = [:]
@@ -437,6 +470,10 @@ final class AIActivityMarkView: NSView {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func refreshAnimationState() {
+        updateAnimation()
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         let circle = bounds.insetBy(dx: 4, dy: 3)
@@ -506,7 +543,10 @@ final class AIActivityMarkView: NSView {
     }
 
     private func updateAnimation() {
-        guard window != nil, activeCount > 0, !isHidden else {
+        guard window != nil,
+              activeCount > 0,
+              !isHidden,
+              shouldAnimate?() ?? true else {
             animationTimer?.invalidate()
             animationTimer = nil
             return
@@ -515,6 +555,14 @@ final class AIActivityMarkView: NSView {
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                guard self.window != nil,
+                      self.activeCount > 0,
+                      !self.isHidden,
+                      self.shouldAnimate?() ?? true else {
+                    self.animationTimer?.invalidate()
+                    self.animationTimer = nil
+                    return
+                }
                 self.phase = (self.phase + 30).truncatingRemainder(dividingBy: 360)
                 self.needsDisplay = true
             }

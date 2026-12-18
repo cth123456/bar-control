@@ -462,6 +462,8 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     private weak var systemDetailView: SystemDetailStripView?
     private weak var powerFlowView: PowerFlowPanelView?
     private weak var servicesWindowMenuItem: NSMenuItem?
+    private weak var serviceCountsRow: ServiceCountsMenuRow?
+    private var renderedServiceList: [ServiceMonitor.Service] = []
     private var servicesWindowRefreshTimer: Timer?
     private weak var settingsWindowMenuItem: NSMenuItem?
     private weak var clipboardHistoryView: ClipboardHistoryStripView?
@@ -585,6 +587,13 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     /// 后台探测输入焦点时避免重叠。
     private var yieldProbeInFlight = false
     private var lastYieldProbeAt = Date.distantPast
+    private struct FrontmostForeignApp {
+        let pid: pid_t
+        let bundleID: String?
+        let name: String?
+    }
+    private var cachedFrontmostForeignApp: FrontmostForeignApp?
+    private var lastFrontmostCacheRefreshAt = Date.distantPast
     private var yieldTimer: Timer?
     private var frontmostObserver: NSObjectProtocol?
     /// 最近一次前台切换时间：自动识别只在刚切过来的应用上生效，
@@ -698,8 +707,9 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     private var selectedUsageAccountKey: String?
     private var refreshTimer: Timer?
     private var menuRebuildScheduled = false
+    private var menuNeedsRebuildAfterClose = false
+    private var lastStatusRefreshCompletedAt = Date.distantPast
     private var sidecarTimer: Timer?
-    private var sidecarPollTick = 0
     /// 随航按下后的本地旋转计时器（不等状态文件回读）。
     private var sidecarSpinTimer: Timer?
     private var metricsTimer: Timer?
@@ -743,6 +753,8 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     /// 连续读不到随航设备的次数：建连瞬间列表会短暂为空，不能立刻判成断开。
     private var sidecarFrame = 0
     private var sidecarTransientShownAt: Date?
+    private var lastSidecarLogKey = ""
+    private var lastSidecarLogAt = Date.distantPast
     private var hasTerminalSidecarStatus: Bool {
         sidecarStatus.state == "success" || sidecarStatus.state == "failure"
     }
@@ -815,54 +827,23 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             self.clipboardHistoryView?.update(entries: self.clipboardHistory.entries)
         }
         clipboardHistory.start()
+        if isScreenLocked {
+            clipboardHistory.suspendForLock()
+        }
         // 远程控制台已并入 phonecodex Mac app，BarControl 不再启动。
         if let switchIndex = CommandLine.arguments.firstIndex(of: "--switch-provider"),
            switchIndex + 1 < CommandLine.arguments.count {
             remoteControl.switchProvider(id: CommandLine.arguments[switchIndex + 1])
         }
+        refreshFrontmostCache()
         refresh()
-        let refreshTimer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
-        }
-        self.refreshTimer = refreshTimer
-        RunLoop.main.add(refreshTimer, forMode: .common)
         refreshSidecarStatus()
-        sidecarTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.sidecarPollTick += 1
-                // 连接中每 2 秒轮询，其余状态每 6 秒读一次。
-                if self.sidecarStatus.state == "connecting" || self.sidecarPollTick % 3 == 0 {
-                    self.refreshSidecarStatus()
-                }
-            }
-        }
+        scheduleNextSidecarPoll()
         refreshSystemMetrics()
-        let metricsTimer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                // 菜单关闭时把 IORegistry/IOReport 采样降到约 10 秒一次；
-                // 展开菜单会立即触发一次并恢复 2 秒节奏。
-                if !self.mainMenuIsOpen,
-                   Date().timeIntervalSince(self.lastPanelMetricsAt ?? .distantPast) < 10 {
-                    return
-                }
-                self.refreshSystemMetrics()
-            }
+        scheduleNextMetricsRefresh()
+        if !isScreenLocked {
+            startBrightnessTimer()
         }
-        self.metricsTimer = metricsTimer
-        RunLoop.main.add(metricsTimer, forMode: .common)
-        let brightnessTimer = Timer(timeInterval: 4, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                // Never let periodic private brightness I/O sit in front of an
-                // active Touch Bar event; the next 4s tick will reconcile it.
-                guard Date().timeIntervalSince(self.lastTouchBarInteractionAt) >= 0.5 else { return }
-                self.maintainTouchBarBrightness()
-            }
-        }
-        self.brightnessTimer = brightnessTimer
-        RunLoop.main.add(brightnessTimer, forMode: .common)
         touchBarInputMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.directTouch, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .gesture]
         ) { [weak self] event in
@@ -902,22 +883,20 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         }
         // 若上次退出前 Touch Bar 停在原生 F1–F12 模式，启动后切回 App 控制条。
         // 用户按 Fn 也可能进入该模式；这里只恢复我们自己的呈现，不改其他 App。
-        let modeRepair = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.repairNativeTouchBarModeIfNeeded() }
+        let modeRepair = Timer(timeInterval: 120, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.repairNativeTouchBarModeIfNeeded() }
         }
         RunLoop.main.add(modeRepair, forMode: .common)
         self.touchBarModeRepairTimer = modeRepair
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
             self?.repairNativeTouchBarModeIfNeeded()
         }
-        // 常驻自愈：每 2 秒检查模块栏是否仍在显示，消失则重新呈现。
-        let dfrTimer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.dfrSelfHealIfNeeded() }
+        // 常驻自愈：每 5 秒检查模块栏是否仍在显示，消失则重新呈现。
+        if !isScreenLocked {
+            startDFRTimer()
         }
-        self.dfrWatchdogTimer = dfrTimer
-        RunLoop.main.add(dfrTimer, forMode: .common)
         let healthTimer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.repairTouchBarIfDisplayAsleep() }
+            MainActor.assumeIsolated { self?.repairTouchBarIfDisplayAsleep() }
         }
         self.touchBarHealthTimer = healthTimer
         RunLoop.main.add(healthTimer, forMode: .common)
@@ -979,14 +958,38 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         // 锁屏/解锁监听：锁屏时系统接管触控栏，解锁后需要重新呈现才能交还。
         let distributed = DistributedNotificationCenter.default()
         let lockedToken = distributed.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.isScreenLocked = true
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.isScreenLocked = true
+                self.clipboardHistory.suspendForLock()
+                self.yieldTimer?.invalidate()
+                self.yieldTimer = nil
+                self.brightnessTimer?.invalidate()
+                self.brightnessTimer = nil
+                self.dfrWatchdogTimer?.invalidate()
+                self.dfrWatchdogTimer = nil
+                self.scheduleNextStatusRefresh()
+                self.scheduleNextMetricsRefresh()
+                self.scheduleNextSidecarPoll()
+                self.refreshTouchBarAnimations()
                 AppLog.write("screen locked: suspending DFR self-heal")
             }
         }
         let unlockedToken = distributed.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.isScreenLocked = false
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.isScreenLocked = false
+                self.clipboardHistory.resumeAfterUnlock()
+                self.refreshFrontmostCache()
+                self.startYieldTicker()
+                self.startBrightnessTimer()
+                self.startDFRTimer()
+                self.refreshStatusIfNeeded(maxAge: 2)
+                self.refreshSystemMetrics()
+                self.refreshSidecarStatus()
+                self.scheduleNextMetricsRefresh()
+                self.scheduleNextSidecarPoll()
+                self.refreshTouchBarAnimations()
                 AppLog.write("screen unlocked: restoring if persistent")
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
                     guard let self else { return }
@@ -1007,9 +1010,18 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
+        ) { [weak self] notification in
+            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let pid = app?.processIdentifier
+            let bundleID = app?.bundleIdentifier
+            let name = app?.localizedName
+            MainActor.assumeIsolated {
                 guard let self else { return }
+                if let pid {
+                    self.updateFrontmostCache(pid: pid, bundleID: bundleID, name: name)
+                } else {
+                    self.refreshFrontmostCache()
+                }
                 self.frontmostChangedAt = Date()
                 self.manualYieldBypass = false
                 self.detailYieldBypassUntil = .distantPast
@@ -1018,8 +1030,39 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             }
         }
         // AX 焦点探测不再依赖全局键盘事件，恢复到原先的轻量节奏。
-        let yieldTicker = Timer(timeInterval: 1.2, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.evaluateTouchBarYield() }
+        if !isScreenLocked {
+            startYieldTicker()
+        }
+    }
+
+    private func startBrightnessTimer() {
+        brightnessTimer?.invalidate()
+        let timer = Timer(timeInterval: 4, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                // Never let periodic private brightness I/O sit in front of an
+                // active Touch Bar event; the next 4s tick will reconcile it.
+                guard Date().timeIntervalSince(self.lastTouchBarInteractionAt) >= 0.5 else { return }
+                self.maintainTouchBarBrightness()
+            }
+        }
+        brightnessTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func startDFRTimer() {
+        dfrWatchdogTimer?.invalidate()
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.dfrSelfHealIfNeeded() }
+        }
+        dfrWatchdogTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func startYieldTicker() {
+        yieldTimer?.invalidate()
+        let yieldTicker = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.evaluateTouchBarYield() }
         }
         self.yieldTimer = yieldTicker
         RunLoop.main.add(yieldTicker, forMode: .common)
@@ -1340,8 +1383,10 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             assert(compactLinkedCards[0] < compactLinkedCards[1])
             assert(abs(compactLinkedCards.reduce(0, +) - 394) < 0.01)
             assert(FrostedPowerFlowView.showsChargingBranch(for: .preview))
-            assert(!FrostedPowerFlowView.showsBatteryBranch(for: .previewBatteryIdle))
-            assert(!FrostedPowerFlowView.showsBatteryBranch(for: .previewBatteryDischarging))
+            assert(FrostedPowerFlowView.showsBatteryBranch(for: .previewBatteryIdle))
+            assert(FrostedPowerFlowView.showsBatteryBranch(for: .previewBatteryDischarging))
+            assert(FrostedPowerFlowView.mainBranchWatts(for: .previewBatteryIdle).count == 2)
+            assert(FrostedPowerFlowView.mainBranchWatts(for: .previewBatteryDischarging).count == 2)
             assert(FrostedPowerFlowView.showsBatteryInput(for: .previewBatteryDischarging))
             assert(FrostedPowerFlowView.showsBatteryInput(for: .previewDynamicHierarchy))
             assert(!FrostedPowerFlowView.batteryFlowIsReversed(for: .preview))
@@ -1356,8 +1401,8 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
                 !FrostedPowerFlowView.displayedOutputNames(for: .previewInternalBreakdown)
                     .contains { $0.contains("进程") }
             )
-            assert(FrostedPowerFlowView.displayedOutputNames(for: .previewBatteryDischarging) == ["其他硬件"])
-            assert(FrostedPowerFlowView.displayedOutputNames(for: .previewWithoutOutputs) == ["其他硬件"])
+            assert(FrostedPowerFlowView.displayedOutputNames(for: .previewBatteryDischarging) == ["CPU", "其他硬件"])
+            assert(FrostedPowerFlowView.displayedOutputNames(for: .previewWithoutOutputs) == ["CPU", "其他硬件"])
             assert(abs((SystemMetrics.previewLocalAndExternalBreakdown.localComputerWatts ?? 0) - 17.7) < 0.001)
             assert(abs(SystemMetrics.previewLocalAndExternalBreakdown.externalOutputWatts - 15.0) < 0.001)
             assert(abs(SystemMetrics.previewLocalAndExternalBreakdown.batterySupplyWatts - 20.1) < 0.001)
@@ -2579,6 +2624,9 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         aiCodingButton = aiCoding
         let activityMark = AIActivityMarkView(frame: .zero)
         activityMark.activeCount = snapshot.activeCount
+        activityMark.shouldAnimate = { [weak self] in
+            self?.mainTouchBarLayerIsActive == true
+        }
         aiActivityMark = activityMark
         aiCoding.addSubview(activityMark)
         container.addSubview(aiCoding)
@@ -2589,6 +2637,9 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             style: powerRunnerStyle
         )
         systemMonitor.onInteraction = { [weak self] in self?.noteTouchBarInteraction() }
+        systemMonitor.shouldAnimate = { [weak self] in
+            self?.mainTouchBarLayerIsActive == true
+        }
         systemMonitor.toolTip = systemMonitorToolTip
         systemMonitorButton = systemMonitor
         container.addSubview(systemMonitor)
@@ -2922,7 +2973,10 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     /// 重建菜单栏。四个模块分组按 Touch Bar 主层组件顺序（componentOrder）排列，
     /// 因此移动 Touch Bar 组件顺序时菜单栏分组顺序会同步跟随。
     private func rebuildMenu() {
-        guard !mainMenuIsOpen else { return }
+        if mainMenuIsOpen {
+            menuNeedsRebuildAfterClose = true
+            return
+        }
         // 同一 run loop 内多个状态源可能同时请求重建菜单；合并成一次，
         // 避免连续替换整个 NSMenu 的 view 层级造成展开动画卡顿。
         if menuRebuildScheduled { return }
@@ -2935,7 +2989,10 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     }
 
     private func rebuildMenuNow() {
-        guard !mainMenuIsOpen else { return }
+        if mainMenuIsOpen {
+            menuNeedsRebuildAfterClose = true
+            return
+        }
         let menu = NSMenu()
         menu.delegate = self
         let sections = InlineMenuSections(menu: menu, expanded: expandedMenuSections)
@@ -2997,6 +3054,8 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         let counts = ServiceMonitor.cachedSnapshot
         var scheduledRun = 0, scheduledTotal = 0, residentRun = 0, residentTotal = 0
         let services = ServiceMonitor.services()
+        renderedServiceList = services
+        serviceCountsRow = nil
         for (service, state) in zip(services, counts.states) {
             if service.isScheduled {
                 scheduledTotal += 1; if state == .running { scheduledRun += 1 }
@@ -3011,6 +3070,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
                               residentRunning: residentRun, residentTotal: residentTotal,
                               unknown: counts.states.allSatisfy { $0 == .unknown })
             serviceRow.onPress = { [weak self] in self?.openServicesWindow() }
+            serviceCountsRow = serviceRow
             let servicesItem = NSMenuItem()
             servicesItem.view = serviceRow
             menu.addItem(servicesItem)
@@ -3076,8 +3136,8 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
 
     private func refreshApplicationYieldRow() {
         let front = frontmostForeignApp
-        applicationYieldRow?.update(name: front?.localizedName,
-                                    enabled: TouchBarYieldPolicy.shouldYield(bundleID: front?.bundleIdentifier))
+        applicationYieldRow?.update(name: front?.name,
+                                    enabled: TouchBarYieldPolicy.shouldYield(bundleID: front?.bundleID))
     }
 
     private func refreshPowerMenuControls() {
@@ -3177,15 +3237,15 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
 
     private var yieldMenuTitle: String {
         guard let front = frontmostForeignApp else { return "当前应用：不适用" }
-        let name = front.localizedName ?? front.bundleIdentifier ?? "当前应用"
-        return TouchBarYieldPolicy.shouldYield(bundleID: front.bundleIdentifier)
+        let name = front.name ?? front.bundleID ?? "当前应用"
+        return TouchBarYieldPolicy.shouldYield(bundleID: front.bundleID)
             ? "\(name)：取消让位"
             : "\(name)：在此应用让位"
     }
 
     @objc private func toggleYieldForFrontmostApp() {
         guard let front = frontmostForeignApp,
-              let bundleID = front.bundleIdentifier else { return }
+              let bundleID = front.bundleID else { return }
         let next = !TouchBarYieldPolicy.shouldYield(bundleID: bundleID)
         TouchBarYieldPolicy.setEnabled(next, for: bundleID)
         manualYieldBypass = false
@@ -3356,7 +3416,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             self.makeServicesWindowBody(snapshot: state, services: services)
         }
         servicesWindowRefreshTimer?.invalidate()
-        servicesWindowRefreshTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+        servicesWindowRefreshTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 guard NSApp.windows.contains(where: { $0.title == "服务" && $0.isVisible }) else {
@@ -3372,7 +3432,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
 
     private func refreshServicesWindowDetails() {
         let services = ServiceMonitor.services()
-        ServiceMonitor.refreshDetailsIfNeeded(for: services, maxAge: 5) { [weak self] detailed in
+        ServiceMonitor.refreshDetailsIfNeeded(for: services, maxAge: 10) { [weak self] detailed in
             guard let self else { return }
             self.refreshServicesWindowBody(
                 snapshot: detailed.snapshot,
@@ -3609,7 +3669,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         ) {
             self.makeSidecarWindowBody(state: state, devices: devices)
         }
-        SidecarConnectionMonitor.refreshIfNeeded { [weak self] in
+        SidecarConnectionMonitor.refreshIfNeeded(maxAge: 0) { [weak self] in
             guard let self else { return }
             self.refreshSidecarWindow()
         }
@@ -4006,6 +4066,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
 
     private func openSettingsWindow() {
         statusItem.menu?.cancelTracking()
+        refreshFrontmostCache()
         ChargingLimitController.shared.refreshSnapshot()
         MenuDetailWindowController.shared.show(
             id: "settings",
@@ -4029,7 +4090,13 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         guard let result = lastUpdateResult else { return "尚未检查" }
         switch result.outcome {
         case let .available(release): return "可更新到 \(release.versionText)"
-        case let .upToDate(latest): return latest.map { "已是最新版本 \($0)" } ?? "已是最新版本"
+        case let .upToDate(latest):
+            guard let latest,
+                  let published = AppVersion(latest),
+                  published < UpdateChecker.shared.currentVersion else {
+                return latest.map { "已是最新版本 \($0)" } ?? "已是最新版本"
+            }
+            return "当前版本高于公开版 \(latest)"
         case .noPublishedRelease: return "仓库还没有发布版本"
         case let .failed(message): return message
         }
@@ -4096,6 +4163,28 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             currentVersion: UpdateChecker.shared.currentVersionText,
             build: UpdateChecker.shared.currentBuildText
         )
+    }
+
+    /// 关于页在已发现新版本后直接进入同一套下载、校验和替换流程，
+    /// 不要求用户再打开 GitHub Releases 页面手动寻找附件。
+    @objc private func openLatestUpdate() {
+        guard case let .available(release)? = lastUpdateResult?.outcome else {
+            checkForUpdatesNow()
+            return
+        }
+        if release.canInstallInApp {
+            UpdatePromptWindowController.shared.beginInstall(
+                release: release,
+                currentVersion: UpdateChecker.shared.currentVersionText,
+                build: UpdateChecker.shared.currentBuildText
+            )
+        } else {
+            UpdatePromptWindowController.shared.show(
+                release: release,
+                currentVersion: UpdateChecker.shared.currentVersionText,
+                build: UpdateChecker.shared.currentBuildText
+            )
+        }
     }
 
     /// 检查更新会同时影响设置页、关于页和菜单摘要；只刷新当前可见的那一页。
@@ -4195,8 +4284,23 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         statusDetail.frame = NSRect(x: 16, y: 56, width: width - 150, height: 14)
         updateCard.addSubview(statusDetail)
 
-        let checkButton = NSButton(title: isCheckingForUpdates ? "检查中…" : "检查更新",
-                                   target: self, action: #selector(checkForUpdatesNow))
+        let availableRelease: SoftwareRelease? = {
+            guard case let .available(release)? = lastUpdateResult?.outcome else { return nil }
+            return release
+        }()
+        let actionTitle: String
+        let actionSelector: Selector
+        if isCheckingForUpdates {
+            actionTitle = "检查中…"
+            actionSelector = #selector(checkForUpdatesNow)
+        } else if let availableRelease {
+            actionTitle = availableRelease.canInstallInApp ? "立即更新" : "查看下载"
+            actionSelector = #selector(openLatestUpdate)
+        } else {
+            actionTitle = "检查更新"
+            actionSelector = #selector(checkForUpdatesNow)
+        }
+        let checkButton = NSButton(title: actionTitle, target: self, action: actionSelector)
         checkButton.bezelStyle = .rounded
         checkButton.controlSize = .regular
         checkButton.isEnabled = !isCheckingForUpdates
@@ -4703,7 +4807,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         }
 
         if let front = frontmostForeignApp,
-           let bundleID = front.bundleIdentifier,
+           let bundleID = front.bundleID,
            !TouchBarYieldPolicy.isDefault(bundleID) {
             y += 6
             addSection("当前前台应用", "cursorarrow.rays")
@@ -4909,6 +5013,20 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
                                      value: "\(PowerFlowPolicyStore.maximumChargePercent)%",
                                      toggle: false, on: false))
         }
+        let sleepGuardThreshold = PowerSleepGuardPolicy.threshold(
+            trickleLowerPercent: PowerFlowPolicyStore.balancedLowerPercent
+        )
+        powerRows.append(RowSpec(
+            id: "powerSleepGuard",
+            title: "锁屏保持在线",
+            subtitle: "阈值取涓流下限 \(PowerFlowPolicyStore.balancedLowerPercent)% − 10% = \(sleepGuardThreshold)%；高于此值或仍在供电时防止空闲休眠",
+            action: #selector(self.togglePowerSleepGuard(_:)),
+            symbol: "lock.shield.fill",
+            symbolOff: "lock.shield",
+            value: nil,
+            toggle: true,
+            on: PowerSleepGuardSettings.isEnabled
+        ))
         var displayLayoutRows = [
             RowSpec(id: "visible", title: "显示 / 收起模块栏",
                     subtitle: "立即显示或撤下模块栏，不影响常驻设置",
@@ -5110,7 +5228,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
 
         let subtitles: [String: String] = [
             "显示与布局": "模块栏显示、常驻与自定义入口",
-            "电源": "充电策略与自动回切阈值",
+            "电源": "充电策略、自动回切与锁屏在线",
             "Touch Bar 让位": "前台应用与输入焦点时自动收起",
             "随航": "iPad 随航连接与环境修复",
             "亮度": "Touch Bar 自动亮度与菜单栏图标",
@@ -5160,14 +5278,23 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         } else {
         let inlineIDs: Set<String> = ["menuModules", "yieldApps", "interface"]
         for spec in group.3 {
+            let isNested = spec.id == "powerSleepGuard"
             let rowHeight: CGFloat = spec.id == "balanced" ? 98 : (["systemLimit", "customBrightness"].contains(spec.id) ? 82 : (spec.id == "brightness" ? 116 : 50))
             let isInline = inlineIDs.contains(spec.id)
             let expanded = settingsInlineExpanded.contains(spec.id)
             let action = isInline
                 ? #selector(toggleSettingsInline(_:))
                 : spec.action
+            let rowX: CGFloat = isNested ? 30 : 0
+            let rowWidth = contentWidth - rowX
+            if isNested {
+                let connector = SettingsHierarchyConnectorView(
+                    frame: NSRect(x: 16, y: y - 8, width: 16, height: rowHeight / 2 + 8)
+                )
+                pane.addSubview(connector)
+            }
             let row = WindowActionRow(
-                frame: NSRect(x: 0, y: y, width: contentWidth, height: rowHeight),
+                frame: NSRect(x: rowX, y: y, width: rowWidth, height: rowHeight),
                 title: spec.title,
                 subtitle: spec.subtitle,
                 symbol: spec.symbol,
@@ -5365,6 +5492,19 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         row.setSwitchState(on: next, animated: true)
         AppLog.write("cable connection notifications enabled=\(next)")
         if next { PowerNotification.requestAuthorization() }
+    }
+
+    @objc private func togglePowerSleepGuard(_ row: WindowActionRow) {
+        let next = !PowerSleepGuardSettings.isEnabled
+        PowerSleepGuardSettings.isEnabled = next
+        row.setSwitchState(on: next, animated: true)
+        if next {
+            PowerSleepGuard.shared.update(metrics: systemMetrics)
+            refreshSystemMetrics()
+        } else {
+            PowerSleepGuard.shared.release(reason: "setting-disabled")
+        }
+        AppLog.write("sleep-guard setting enabled=\(next)")
     }
 
     private func cacheCurrentCableSnapshots(specs: InterfaceSpecs, metrics: SystemMetrics) {
@@ -5803,6 +5943,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         suppressYieldEvaluationUntil = Date().addingTimeInterval(1.5)
         mainMenuIsOpen = true
         aiDisplayMenuOpen = true
+        refreshFrontmostCache()
         refreshApplicationYieldRow()
         refreshPowerMenuControls()
         // 首帧使用最近一次真实采样；冷启动显示已有占位，采样完成后原位更新。
@@ -5817,8 +5958,12 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             guard self.mainMenuIsOpen else { return }
+            self.scheduleNextMetricsRefresh()
+            self.scheduleNextSidecarPoll()
             self.refreshSystemMetrics()
             self.refreshServicesMenuItem(force: true)
+            self.refreshSidecarStatus()
+            self.refreshStatusIfNeeded(maxAge: 2)
         }
         AppLog.write("menu open cached callback \(String(format: "%.1f", (CACurrentMediaTime() - started) * 1_000))ms")
     }
@@ -5832,9 +5977,14 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             quotaView?.update(with: snapshot.limits, platforms: snapshot.platforms, accounts: snapshot.accounts)
         }
         powerFlowView?.stopAnimating()
+        scheduleNextStatusRefresh()
+        scheduleNextMetricsRefresh()
+        scheduleNextSidecarPoll()
         // 跟踪期间不替换菜单；关闭后吸收最新服务、账户和开关状态。
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            guard self.menuNeedsRebuildAfterClose else { return }
+            self.menuNeedsRebuildAfterClose = false
             self.rebuildMenu()
         }
     }
@@ -5941,16 +6091,26 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     /// 仍会 report visible，但远端宿主已经没了——表现为图标凭空消失。
     /// 用 PID 变化作为“必须重绑”的硬信号。
     private var lastControlStripPID: pid_t = 0
+    private var lastControlStripPIDCheckAt = Date.distantPast
 
     private func controlStripPID() -> pid_t {
-        NSWorkspace.shared.runningApplications
-            .first { $0.bundleIdentifier?.lowercased() == "com.apple.controlstrip" }?
-            .processIdentifier ?? 0
+        // 定向查询单个 bundle id，避免遍历所有运行中的应用并逐个触发 LaunchServices XPC。
+        NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.controlstrip")
+            .first?.processIdentifier ?? 0
     }
 
     private func ensureKeyboardLockStripAlive() {
         guard !isScreenLocked else { return }
-        let stripPID = controlStripPID()
+        let now = Date()
+        let shouldCheckPID = lastControlStripPID == 0
+            || now.timeIntervalSince(lastControlStripPIDCheckAt) >= 20
+        let stripPID: pid_t
+        if shouldCheckPID {
+            lastControlStripPIDCheckAt = now
+            stripPID = controlStripPID()
+        } else {
+            stripPID = lastControlStripPID
+        }
         if stripPID != 0 {
             if lastControlStripPID != 0, stripPID != lastControlStripPID {
                 AppLog.write("ControlStrip restarted \(lastControlStripPID)->\(stripPID); re-registering")
@@ -5981,10 +6141,10 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
                 ControlStrip.setPresence(for: identifier, visible: true)
             }
         }
-        // 诊断探针：每 60 秒对固定区截图一次，量化“注册成功但不绘制”的状态。
+        // 诊断探针：每 4 分钟对固定区截图一次，量化“注册成功但不绘制”的状态。
         // 只在模态未显示且别的 App 未持锁时做，避免干扰。
         if !mainBarShown, Date() >= mainBarHiddenUntil,
-           Date().timeIntervalSince(lastInvisibleProbeAt) > 60,
+           Date().timeIntervalSince(lastInvisibleProbeAt) > 240,
            controlStripItem != nil {
             lastInvisibleProbeAt = Date()
             let result = classifyRealTouchBar(stage: "strip-probe")
@@ -6015,13 +6175,47 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         KeyboardLockController.shared.refreshPermission()
         guard !isRefreshing else { return }
         isRefreshing = true
+        refreshTimer?.invalidate()
+        refreshTimer = nil
         Task { [weak self] in
             guard let self else { return }
             let next = await statusClient.fetch()
             snapshot = next
             isRefreshing = false
+            lastStatusRefreshCompletedAt = Date()
             updateVisibleStatus()
+            scheduleNextStatusRefresh()
         }
+    }
+
+    private func refreshStatusIfNeeded(maxAge: TimeInterval = 0) {
+        guard !isRefreshing else { return }
+        if Date().timeIntervalSince(lastStatusRefreshCompletedAt) < maxAge {
+            scheduleNextStatusRefresh()
+            return
+        }
+        refresh()
+    }
+
+    private func scheduleNextStatusRefresh() {
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        guard !isRefreshing else { return }
+        let active = snapshot.activeCount > 0 || snapshot.state == "running"
+        let interval = CodexStatusRefreshPolicy.interval(
+            active: active,
+            menuOpen: mainMenuIsOpen,
+            screenLocked: isScreenLocked
+        )
+        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.refreshTimer = nil
+                self.refresh()
+            }
+        }
+        refreshTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     /// 策略变更后立即采样，并在硬件重新协商期间短时追踪；不叠加并发读取。
@@ -6140,10 +6334,12 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             // blocked IOKit readers if the underlying system call is wedged.
             if let startedAt = metricsFetchStartedAt,
                Date().timeIntervalSince(startedAt) < 8 {
+                scheduleNextMetricsRefresh(interval: 2)
                 return
             }
             guard activeMetricsReaders < 2 else {
                 AppLog.write("metrics refresh watchdog: concurrent reader cap reached")
+                scheduleNextMetricsRefresh(interval: 2)
                 return
             }
             AppLog.write("metrics refresh watchdog: previous fetch exceeded 8s")
@@ -6153,71 +6349,109 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         metricsRefreshGeneration &+= 1
         let generation = metricsRefreshGeneration
         activeMetricsReaders += 1
+        let includeDiagnostics = needsDetailedMetrics
         Task { [weak self] in
-            let next = await SystemMetricsReader.fetch()
+            let next = await SystemMetricsReader.fetch(includeDiagnostics: includeDiagnostics)
             guard let self else { return }
             self.activeMetricsReaders = max(0, self.activeMetricsReaders - 1)
             guard generation == self.metricsRefreshGeneration else {
                 AppLog.write("metrics stale sample discarded generation=\(generation)")
+                self.scheduleNextMetricsRefresh()
                 return
             }
-            systemMetrics = next
-            duoMenuIcon?.update(battery: next.batteryPercent, charging: next.showsChargingIndicator)
+            let effective = includeDiagnostics
+                ? next
+                : next.preservingDiagnostics(from: self.systemMetrics)
+            self.systemMetrics = effective
+            PowerSleepGuard.shared.update(metrics: effective)
+            duoMenuIcon?.update(battery: effective.batteryPercent, charging: effective.showsChargingIndicator)
             // 功率与设备走向先上屏，不等待接口/线缆详情的 IORegistry 扫描。
             lastPanelMetricsAt = Date()
             updateSystemMonitor()
-            powerFlowView?.metrics = next
-            systemDetailView?.metrics = next
+            powerFlowView?.metrics = effective
+            systemDetailView?.metrics = effective
             updateMenuSummary(for: .systemMonitor)
-            let needsInterfaceSpecs = interfaceSpecsPowerState != next.externalPower
+            let needsInterfaceSpecs = interfaceSpecsPowerState != effective.externalPower
                 || Date().timeIntervalSince(interfaceSpecsReadAt) > 30
             if needsInterfaceSpecs {
                 let specs = await Task.detached(priority: .utility) { InterfaceSpecsReader.read() }.value
                 guard generation == self.metricsRefreshGeneration else {
                     AppLog.write("metrics stale interface detail discarded generation=\(generation)")
+                    self.scheduleNextMetricsRefresh()
                     return
                 }
                 interfaceSpecs = specs
                 interfaceSpecsReadAt = Date()
-                interfaceSpecsPowerState = next.externalPower
-                cacheCurrentCableSnapshots(specs: specs, metrics: next)
+                interfaceSpecsPowerState = effective.externalPower
+                cacheCurrentCableSnapshots(specs: specs, metrics: effective)
             }
             isMetricsRefreshing = false
             metricsFetchStartedAt = nil
             powerFlowView?.interfaceSpecs = interfaceSpecs
             InterfaceDetailWindowController.shared.updateIfVisible(
                 specs: interfaceSpecs,
-                metrics: next
+                metrics: effective
             )
             // Auto rules only run after the panel has claimed the limit, so
             // an externally configured limit is never overwritten silently.
-            self.applyAutomaticPowerPolicy(for: next)
+            self.applyAutomaticPowerPolicy(for: effective)
             // Automatic low-battery policy changes must also reconcile the
             // privileged adapter state, not only update the MCL charge cap.
             AdapterDischargeController.shared.maintainSafety(
                 policy: PowerFlowPolicyStore.current,
-                metrics: next
+                metrics: effective
             )
-            self.diagnoseChargerBottleneck(next)
+            self.diagnoseChargerBottleneck(effective)
             // 开启低电量自动策略时由 Bar Control 接管充电上限：
             // 只有「优先充电」才放开到 100%，其余策略保持 80–90% / 当前电量。
             ChargingLimitController.shared.update(
                 policy: PowerFlowPolicyStore.current,
-                metrics: next,
+                metrics: effective,
                 userInitiated: false
             )
             self.refreshPowerMenuControls()
-            self.powerFlowView?.metrics = next
+            self.powerFlowView?.metrics = effective
             let metricsKey = systemMonitorToolTip
             if lastLoggedMetrics.isEmpty {
-                let adapter = next.adapterLimitWatts.map { String(format: "%.1f", $0) } ?? "--"
-                let battery = next.batteryWatts.map { String(format: "%.1f", $0) } ?? "--"
-                let input = next.inputWatts.map { String(format: "%.1f", $0) } ?? "--"
-                let outputs = next.usbOutputs.map { "\($0.name):\(String(format: "%.1f", $0.watts))W" }.joined(separator: ",")
-                AppLog.write("metrics \(metricsKey) adapter=\(adapter) input=\(input) battery=\(battery) usbOut=[\(outputs)] external=\(next.externalPower) iPadBattery=\(next.externalBatteryPercent.map(String.init) ?? "unknown")")
+                let adapter = effective.adapterLimitWatts.map { String(format: "%.1f", $0) } ?? "--"
+                let battery = effective.batteryWatts.map { String(format: "%.1f", $0) } ?? "--"
+                let input = effective.inputWatts.map { String(format: "%.1f", $0) } ?? "--"
+                let outputs = effective.usbOutputs.map { "\($0.name):\(String(format: "%.1f", $0.watts))W" }.joined(separator: ",")
+                AppLog.write("metrics \(metricsKey) adapter=\(adapter) input=\(input) battery=\(battery) usbOut=[\(outputs)] external=\(effective.externalPower) iPadBattery=\(effective.externalBatteryPercent.map(String.init) ?? "unknown")")
             }
             lastLoggedMetrics = metricsKey
+            self.scheduleNextMetricsRefresh()
         }
+    }
+
+    private func scheduleNextMetricsRefresh(interval override: TimeInterval? = nil) {
+        metricsTimer?.invalidate()
+        metricsTimer = nil
+        let timer = Timer(timeInterval: override ?? metricsRefreshInterval, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.metricsTimer = nil
+                self.refreshSystemMetrics()
+            }
+        }
+        metricsTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private var metricsRefreshInterval: TimeInterval {
+        if mainMenuIsOpen
+            || InterfaceDetailWindowController.shared.isVisible
+            || touchBar.defaultItemIdentifiers == systemIdentifiers {
+            return 2
+        }
+        if isScreenLocked { return 30 }
+        return 10
+    }
+
+    private var needsDetailedMetrics: Bool {
+        mainMenuIsOpen
+            || InterfaceDetailWindowController.shared.isVisible
+            || touchBar.defaultItemIdentifiers == systemIdentifiers
     }
 
     private func updateSystemMonitor() {
@@ -6274,11 +6508,37 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
 
     /// 服务探测不阻塞菜单或 3 秒状态刷新，跟踪期间只更新摘要。
     private func refreshServicesMenuItem(force: Bool = false) {
-        ServiceMonitor.refreshIfNeeded(maxAge: force ? 0 : 5) { [weak self] _ in
+        ServiceMonitor.refreshIfNeeded(maxAge: force ? 0 : 15) { [weak self] next in
             guard let self else { return }
+            let services = ServiceMonitor.services()
+            self.updateServiceCountsRow(snapshot: next, services: services)
             self.inlineMenuSections?.updateSummary(self.servicesSummary, for: "services", badges: self.serviceBadges)
+            guard self.serviceCountsRow == nil || services != self.renderedServiceList else { return }
             self.rebuildMenu()
         }
+    }
+
+    private func updateServiceCountsRow(
+        snapshot: ServiceMonitor.Snapshot,
+        services: [ServiceMonitor.Service]
+    ) {
+        var scheduledRun = 0, scheduledTotal = 0, residentRun = 0, residentTotal = 0
+        for (service, state) in zip(services, snapshot.states) {
+            if service.isScheduled {
+                scheduledTotal += 1
+                if state == .running { scheduledRun += 1 }
+            } else {
+                residentTotal += 1
+                if state == .running { residentRun += 1 }
+            }
+        }
+        serviceCountsRow?.update(
+            scheduledRunning: scheduledRun,
+            scheduledTotal: scheduledTotal,
+            residentRunning: residentRun,
+            residentTotal: residentTotal,
+            unknown: snapshot.states.allSatisfy { $0 == .unknown }
+        )
     }
 
     private func layoutAIActivityMark() {
@@ -6295,10 +6555,20 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     }
 
     private func refreshSidecarStatus() {
-        SidecarConnectionMonitor.refreshIfNeeded { [weak self] in
+        defer { scheduleNextSidecarPoll() }
+        // 主模块只反映一次操作的短暂状态；连接与否在菜单摘要/详情窗口中展示。
+        // 不根据“系统检测到 iPad”改写为 success，否则动画结束后无法回到默认双向态。
+        let next = SidecarStatus.load(from: sidecarStateURL)
+        SidecarConnectionMonitor.refreshIfNeeded(maxAge: sidecarMonitorMaxAge(for: next.state)) { [weak self] in
             guard let self else { return }
             let devices = SidecarConnectionMonitor.connectedDevices
-            AppLog.write("sidecar connection snapshot count=\(devices?.count.description ?? "unknown")")
+            let logKey = devices?.joined(separator: "|") ?? "unknown"
+            let now = Date()
+            if logKey != lastSidecarLogKey || now.timeIntervalSince(lastSidecarLogAt) >= 60 {
+                lastSidecarLogKey = logKey
+                lastSidecarLogAt = now
+                AppLog.write("sidecar connection snapshot count=\(devices?.count.description ?? "unknown")")
+            }
             self.updateMenuSummary(for: .sidecar)
             let wasChecked = self.sidecarSessionChecked
             let wasConnected = self.sidecarSessionConnected
@@ -6316,10 +6586,8 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             if !wasChecked, !self.sidecarSessionConnected {
                 self.autoShowMain()
             }
+            self.scheduleNextSidecarPoll()
         }
-        // 主模块只反映一次操作的短暂状态；连接与否在菜单摘要/详情窗口中展示。
-        // 不根据“系统检测到 iPad”改写为 success，否则动画结束后无法回到默认双向态。
-        let next = SidecarStatus.load(from: sidecarStateURL)
         // 结果页至少完整展示 minimumResultDisplay 秒，避免一闪而过。
         if next.state == "idle", let shownAt = sidecarTransientShownAt {
             let elapsed = Date().timeIntervalSince(shownAt)
@@ -6373,6 +6641,41 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             }
             attemptRestore(0)
         }
+    }
+
+    private func sidecarMonitorMaxAge(for state: String) -> TimeInterval {
+        if state == "connecting" || SidecarPilotEngine.isPipelineRunning || sidecarTogglePreparing {
+            return 1.5
+        }
+        if mainMenuIsOpen { return 0 }
+        if isScreenLocked { return 25 }
+        return 8
+    }
+
+    private func scheduleNextSidecarPoll() {
+        sidecarTimer?.invalidate()
+        sidecarTimer = nil
+        let interval: TimeInterval
+        if sidecarStatus.state == "connecting"
+            || SidecarPilotEngine.isPipelineRunning
+            || sidecarTogglePreparing {
+            interval = 2
+        } else if mainMenuIsOpen {
+            interval = 2
+        } else if isScreenLocked {
+            interval = 30
+        } else {
+            interval = 10
+        }
+        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.sidecarTimer = nil
+                self.refreshSidecarStatus()
+            }
+        }
+        sidecarTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private var sidecarTitle: String {
@@ -6813,18 +7116,21 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             delay: touchBarIdleDelay
         )
         let target = idle ? touchBarIdleDimmingStep : touchBarActiveDimmingStep
-        let before = touchBarPower.currentDimmingStep()
         // 系统接管/唤醒后，即使客户端仍报告相同档位，也定期重新下发目标档位。
-        let force = now.timeIntervalSince(lastBrightnessReassertionAt) >= 5
-        _ = touchBarPower.dimIfVisible(to: target, force: force)
-        if force || before != target { lastBrightnessReassertionAt = now }
-        let after = touchBarPower.currentDimmingStep()
-        // 只在真正改变档位时记录，避免每 5 秒刷一条日志。
-        if before != after || appliedDimmingStep != after {
-            appliedDimmingStep = after
-            AppLog.write(
-                "Touch Bar brightness \(idle ? "idle" : "active") step \(before.map(String.init) ?? "unknown") -> \(after.map(String.init) ?? "unknown")"
-            )
+        // 20 秒一次足够兜底；平时只有目标档位变化才读写私有调光 API。
+        let force = now.timeIntervalSince(lastBrightnessReassertionAt) >= 20
+        if force || appliedDimmingStep != target {
+            let before = touchBarPower.currentDimmingStep()
+            _ = touchBarPower.dimIfVisible(to: target, force: force)
+            if force || before != target { lastBrightnessReassertionAt = now }
+            let after = touchBarPower.currentDimmingStep()
+            // 只在真正改变档位时记录，避免周期性刷日志。
+            if before != after || appliedDimmingStep != after {
+                appliedDimmingStep = after
+                AppLog.write(
+                    "Touch Bar brightness \(idle ? "idle" : "active") step \(before.map(String.init) ?? "unknown") -> \(after.map(String.init) ?? "unknown")"
+                )
+            }
         }
         // 调光档位不是实际背光。按 Touch Bar 的真实 display ID 控制亮度，
         // 防止系统自动亮度把活跃档 0 仍压到约 12 nit。
@@ -6837,6 +7143,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             idlePercent: automaticIdleBrightnessPercent
         ) else { return }
         let changed = lastActualBrightnessTarget != level
+        var readback = actual
         if TouchBarBrightnessPolicy.shouldAdjust(current: actual.brightness, target: level,
                                                 targetChanged: changed || customTouchBarBrightness,
                                                 userRequested: changed,
@@ -6845,9 +7152,9 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
                 AppLog.write("Touch Bar brightness write failed target=\(level)")
                 return
             }
+            readback = touchBarPower.actualBrightness() ?? actual
         }
         lastActualBrightnessTarget = level
-        let readback = touchBarPower.actualBrightness() ?? actual
         let key = String(format: "%d/%.2f/%.2f/%.0f", readback.display_id, level, readback.brightness, readback.nits)
         if key != lastActualBrightnessLog {
             lastActualBrightnessLog = key
@@ -6929,6 +7236,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         suppressYieldEvaluationUntil = Date().addingTimeInterval(1.5)
         touchBar.defaultItemIdentifiers = detailIdentifiers
         presentTouchBar()
+        refreshTouchBarAnimations()
     }
 
     private func showUsageDetails(_ key: String) {
@@ -6939,6 +7247,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         detailYieldBypassUntil = Date().addingTimeInterval(10)
         touchBar.defaultItemIdentifiers = usageIdentifiers
         presentTouchBar()
+        refreshTouchBarAnimations()
     }
 
     @objc private func showClipboardHistory() {
@@ -6948,6 +7257,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         detailYieldBypassUntil = Date().addingTimeInterval(10)
         touchBar.defaultItemIdentifiers = clipboardIdentifiers
         presentTouchBar()
+        refreshTouchBarAnimations()
     }
 
     @objc private func toggleClipboardCapture() {
@@ -6971,6 +7281,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             touchBar.defaultItemIdentifiers = systemIdentifiers
         }
         presentTouchBar()
+        refreshTouchBarAnimations()
         // 详情视图已绑定 systemDetailView.metrics；切换后立即用最新采样刷一次。
         systemDetailView?.metrics = systemMetrics
     }
@@ -6985,6 +7296,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         yieldDismissed = false
         mainBarHiddenUntil = Date().addingTimeInterval(3)
         dismissMainModalKeepingTrayIconVisible()
+        refreshTouchBarAnimations()
         AppLog.write("main bar hidden by user until=\(manualHideWindow?.label ?? "-")")
     }
 
@@ -7087,6 +7399,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             touchBar.defaultItemIdentifiers = mainIdentifiers
         }
         presentTouchBar(userInitiated: userInitiated)
+        refreshTouchBarAnimations()
         // 背光读写走私有 DFR API，硬件响应慢时不能挡住模态栏首帧。
         DispatchQueue.main.async { [weak self] in
             self?.noteTouchBarInteraction()
@@ -7110,7 +7423,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             applyYieldState(false)
             return
         }
-        if TouchBarYieldPolicy.shouldYield(bundleID: front.bundleIdentifier) {
+        if TouchBarYieldPolicy.shouldYield(bundleID: front.bundleID) {
             textFocusEditing = false
             applyYieldState(true)
             return
@@ -7129,14 +7442,14 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
               Date().timeIntervalSince(lastYieldProbeAt) >= 0.5 else { return }
         yieldProbeInFlight = true
         lastYieldProbeAt = Date()
-        let pid = front.processIdentifier
-        let bundleID = front.bundleIdentifier ?? "?"
+        let pid = front.pid
+        let bundleID = front.bundleID ?? "?"
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let editing = TouchBarYieldPolicy.focusedElementIsTextInput(pid: pid)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.yieldProbeInFlight = false
-                guard self.frontmostForeignApp?.processIdentifier == pid,
+                guard self.frontmostForeignApp?.pid == pid,
                       !self.manualYieldBypass else { return }
                 if self.textFocusEditing != editing {
                     self.textFocusEditing = editing
@@ -7159,8 +7472,9 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             guard mainBarShown else { return }
             mainBarShown = false
             dismissMainModalKeepingTrayIconVisible()
+            refreshTouchBarAnimations()
             AppLog.write(
-                "bar yielded app=\(frontmostForeignApp?.bundleIdentifier ?? "-") textFocus=\(textFocusEditing)"
+                "bar yielded app=\(frontmostForeignApp?.bundleID ?? "-") textFocus=\(textFocusEditing.map { $0 ? "text" : "non-text" } ?? "unknown")"
             )
             return
         }
@@ -7185,10 +7499,43 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     private var lastMainShowRequestAt = Date.distantPast
 
     /// 前台的外来应用（不是我们自己）。
-    private var frontmostForeignApp: NSRunningApplication? {
-        guard let front = NSWorkspace.shared.frontmostApplication,
-              front.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
-        return front
+    /// 由应用激活通知、解锁和菜单打开时刷新缓存；高频让位评估只读缓存，
+    /// 不再每 2 秒跨进程查询 LaunchServices。
+    private var frontmostForeignApp: FrontmostForeignApp? {
+        if Date().timeIntervalSince(lastFrontmostCacheRefreshAt) > 30 {
+            refreshFrontmostCache()
+        }
+        return cachedFrontmostForeignApp
+    }
+
+    private func refreshFrontmostCache() {
+        refreshFrontmostCache(NSWorkspace.shared.frontmostApplication)
+    }
+
+    private func refreshFrontmostCache(_ app: NSRunningApplication?) {
+        guard let app else {
+            lastFrontmostCacheRefreshAt = Date()
+            cachedFrontmostForeignApp = nil
+            return
+        }
+        updateFrontmostCache(
+            pid: app.processIdentifier,
+            bundleID: app.bundleIdentifier,
+            name: app.localizedName
+        )
+    }
+
+    private func updateFrontmostCache(pid: pid_t, bundleID: String?, name: String?) {
+        lastFrontmostCacheRefreshAt = Date()
+        guard pid != ProcessInfo.processInfo.processIdentifier else {
+            cachedFrontmostForeignApp = nil
+            return
+        }
+        cachedFrontmostForeignApp = FrontmostForeignApp(
+            pid: pid,
+            bundleID: bundleID,
+            name: name
+        )
     }
 
     /// 当前是否应该把 Touch Bar 中间区域让给前台应用。
@@ -7196,7 +7543,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     private var shouldYieldTouchBar: Bool {
         guard let front = frontmostForeignApp else { return false }
         if manualYieldBypass || detailLayerActive || Date() < detailYieldBypassUntil { return false }
-        if TouchBarYieldPolicy.shouldYield(bundleID: front.bundleIdentifier) { return true }
+        if TouchBarYieldPolicy.shouldYield(bundleID: front.bundleID) { return true }
         guard TouchBarYieldPolicy.textFocusYieldEnabled else { return false }
         return TouchBarYieldPolicy.shouldYieldForTextFocus(
             isEditing: textFocusEditing,
@@ -7217,6 +7564,17 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     private var activeTouchBarWindow: NSWindow? {
         guard let identifier = touchBar.defaultItemIdentifiers.first?.rawValue else { return nil }
         return touchBarItems[identifier]?.view?.window
+    }
+
+    private var mainTouchBarLayerIsActive: Bool {
+        !isScreenLocked
+            && mainBarShown
+            && touchBar.defaultItemIdentifiers == mainIdentifiers
+    }
+
+    private func refreshTouchBarAnimations() {
+        aiActivityMark?.refreshAnimationState()
+        systemMonitorButton?.updateAnimationState()
     }
 
     /// 用户按 Fn、或在系统设置里选择 F1–F12 后，Touch Bar 会整条换成原生功能键。
@@ -7279,10 +7637,10 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             .compactMap { $0?.window }
 
         // 视图存在、坐标正常，但系统模态中间区实际为空（只剩叉号）。
-        // 每 10 秒才截一次实体 Touch Bar，连续两次为空才做普通重呈现。
+        // 每 4 分钟才截一次实体 Touch Bar，连续两次为空才做普通重呈现。
         if windows.isEmpty == false,
            !systemOwnsTouchBar,
-           Date().timeIntervalSince(lastInvisibleProbeAt) > 60 {
+           Date().timeIntervalSince(lastInvisibleProbeAt) > 240 {
             lastInvisibleProbeAt = Date()
             let result = classifyRealTouchBar(stage: "watchdog")
             if result.captured, !result.hasContent {
@@ -7345,7 +7703,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         if TouchBarYieldPolicy.autoLearnEnabled,
            Date().timeIntervalSince(frontmostChangedAt) < 15,
            let front = frontmostForeignApp,
-           let bundleID = front.bundleIdentifier,
+           let bundleID = front.bundleID,
            !bundleID.isEmpty,
            bundleID != "com.apple.finder" {
             guard degenerateWindowChecks >= 2 else { return }
@@ -7389,6 +7747,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
 
     /// 主屏醒着时才允许主动唤醒触控栏：主屏睡着时声明用户活动会把整台机器点亮。
     private func repairTouchBarIfDisplayAsleep() {
+        guard !isScreenLocked else { return }
         guard CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
         guard touchBarPower.displayState != 2 else { return }
         AppLog.write("touch bar display reported off while main display awake")
@@ -8839,6 +9198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        PowerSleepGuard.shared.release(reason: "app-terminate")
         ChargingLimitController.shared.restoreSystemSettingSynchronously(reason: "quit")
         AdapterDischargeController.shared.restoreSynchronously()
         // 退出即解锁：事件监听随进程消失，键盘本身会恢复；这里同步清掉持久化状态，

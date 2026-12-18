@@ -173,8 +173,7 @@ final class UniversalControlWatchdog: @unchecked Sendable {
     }
 
     private func sidecarIsConnected() -> Bool {
-        command("/usr/sbin/system_profiler", ["SPDisplaysDataType", "-json"])
-            .contains("Sidecar Display")
+        SidecarDisplayProbe.isConnected()
     }
 
     private func command(_ executable: String, _ arguments: [String]) -> String {

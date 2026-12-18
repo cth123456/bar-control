@@ -4,16 +4,20 @@ import Foundation
 
 enum UpdateInstallError: LocalizedError, Equatable {
     case noAsset
+    case alreadyInstalling
     case downloadFailed(String)
     case checksumMismatch
     case invalidArchive
     case signatureInvalid
+    case wrongApplication
     case installFailed(String)
 
     var errorDescription: String? {
         switch self {
         case .noAsset:
             return "这个版本没有提供安装包，只能打开下载页"
+        case .alreadyInstalling:
+            return "更新正在安装，请稍候"
         case let .downloadFailed(message):
             return "下载失败：\(message)"
         case .checksumMismatch:
@@ -22,6 +26,8 @@ enum UpdateInstallError: LocalizedError, Equatable {
             return "安装包格式不正确，已取消更新"
         case .signatureInvalid:
             return "安装包签名无效，已取消更新"
+        case .wrongApplication:
+            return "安装包不是 Bar Control，已取消更新"
         case let .installFailed(message):
             return "替换应用失败：\(message)"
         }
@@ -48,7 +54,7 @@ final class UpdateInstaller {
         _ release: SoftwareRelease,
         progress: @escaping @MainActor (String, Double) -> Void
     ) async throws {
-        guard !isInstalling else { return }
+        guard !isInstalling else { throw UpdateInstallError.alreadyInstalling }
         guard let assetURL = release.assetURL else { throw UpdateInstallError.noAsset }
         isInstalling = true
         defer { isInstalling = false }
@@ -82,6 +88,7 @@ final class UpdateInstaller {
 
         progress("正在验证签名…", 1)
         try Self.verifySignature(app)
+        try Self.verifyApplicationIdentity(app, expectedVersion: release.versionText)
 
         progress("正在替换应用…", 1)
         let target = Self.targetAppURL
@@ -172,6 +179,21 @@ final class UpdateInstaller {
         try process.run()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else { throw UpdateInstallError.signatureInvalid }
+    }
+
+    /// 防止 Release 里的其它 ZIP 或错误文件被当成 Bar Control 替换进 /Applications。
+    static func verifyApplicationIdentity(_ app: URL, expectedVersion: String) throws {
+        guard let bundle = Bundle(url: app),
+              bundle.bundleIdentifier == "local.codex.CodexTouchBarNative" else {
+            throw UpdateInstallError.wrongApplication
+        }
+        let shortVersion = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        guard let shortVersion,
+              let actual = AppVersion(shortVersion),
+              let expected = AppVersion(expectedVersion),
+              actual == expected else {
+            throw UpdateInstallError.wrongApplication
+        }
     }
 
     /// 等旧进程退出后替换；失败时把备份移回来。
