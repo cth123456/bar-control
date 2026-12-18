@@ -7985,11 +7985,11 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         }
         sidecarTogglePreparing = true
         beginSidecarConnectingLocally(message: "正在切换模式")
-        Task.detached(priority: .userInitiated) { [weak self] in
+        Task.detached(priority: .userInitiated) {
             let devices = SidecarConnectionReader.read()
-            await MainActor.run {
-                guard let self else { return }
+            await MainActor.run { [weak self] in
                 SidecarConnectionMonitor.apply(devices)
+                guard let self else { return }
                 if devices?.isEmpty == false {
                     AppLog.write("sidecar toggle -> disconnect to Universal Control")
                     self.runSidecarDisconnect()
