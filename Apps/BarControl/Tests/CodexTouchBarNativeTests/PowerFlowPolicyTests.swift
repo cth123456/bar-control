@@ -56,11 +56,46 @@ final class PowerFlowPolicyTests: XCTestCase {
         )
     }
 
-    func testManualSelectionIsHeldUntilAutoRuleActs() {
-        XCTAssertTrue(PowerFlowPolicy.shouldHoldManualSelection(manualOverride: true, priority: .keep))
-        XCTAssertFalse(PowerFlowPolicy.shouldHoldManualSelection(manualOverride: true, priority: .charging))
-        XCTAssertFalse(PowerFlowPolicy.shouldHoldManualSelection(manualOverride: true, priority: .discharging))
-        XCTAssertFalse(PowerFlowPolicy.shouldHoldManualSelection(manualOverride: true, priority: .bothLow))
-        XCTAssertFalse(PowerFlowPolicy.shouldHoldManualSelection(manualOverride: false, priority: .keep))
+    func testExistingLowIPadDoesNotImmediatelyUndoManualSelection() {
+        var context = ManualPowerPolicyContext(macBattery: 31, deviceBattery: 8, macLow: 30, deviceLow: 30)
+        for percent in [8, 8, 9, 15, 29] {
+            XCTAssertFalse(context.hasNewThresholdEvent(
+                macBattery: 31, deviceBattery: percent, macLow: 30, deviceLow: 30
+            ))
+        }
+    }
+
+    func testMacCrossingLowThresholdReleasesManualOverride() {
+        var context = ManualPowerPolicyContext(macBattery: 31, deviceBattery: 8, macLow: 30, deviceLow: 30)
+        XCTAssertFalse(context.hasNewThresholdEvent(macBattery: 30, deviceBattery: 8, macLow: 30, deviceLow: 30))
+        XCTAssertTrue(context.hasNewThresholdEvent(macBattery: 29, deviceBattery: 8, macLow: 30, deviceLow: 30))
+    }
+
+    func testDeviceRecoveryAndNewLowBothTriggerRules() {
+        var context = ManualPowerPolicyContext(macBattery: 60, deviceBattery: 8, macLow: 30, deviceLow: 30)
+        XCTAssertTrue(context.hasNewThresholdEvent(macBattery: 60, deviceBattery: 30, macLow: 30, deviceLow: 30))
+        XCTAssertFalse(context.hasNewThresholdEvent(macBattery: 60, deviceBattery: 31, macLow: 30, deviceLow: 30))
+        XCTAssertTrue(context.hasNewThresholdEvent(macBattery: 60, deviceBattery: 29, macLow: 30, deviceLow: 30))
+    }
+
+    func testUnknownBatteryIsNotMistakenForThresholdRecovery() {
+        var context = ManualPowerPolicyContext(macBattery: 60, deviceBattery: 8, macLow: 30, deviceLow: 30)
+        XCTAssertFalse(context.hasNewThresholdEvent(macBattery: nil, deviceBattery: nil, macLow: 30, deviceLow: 30))
+        XCTAssertFalse(context.hasNewThresholdEvent(macBattery: 60, deviceBattery: 8, macLow: 30, deviceLow: 30))
+        XCTAssertTrue(context.hasNewThresholdEvent(macBattery: 29, deviceBattery: nil, macLow: 30, deviceLow: 30))
+    }
+
+    func testInitiallyUnknownDeviceEstablishesBaselineWithoutUndoingClick() {
+        var context = ManualPowerPolicyContext(macBattery: 60, deviceBattery: nil, macLow: 30, deviceLow: 30)
+        XCTAssertFalse(context.hasNewThresholdEvent(macBattery: 60, deviceBattery: 8, macLow: 30, deviceLow: 30))
+        XCTAssertTrue(context.hasNewThresholdEvent(macBattery: 60, deviceBattery: 30, macLow: 30, deviceLow: 30))
+    }
+
+    func testManualContextSurvivesRestart() throws {
+        let original = ManualPowerPolicyContext(macBattery: 31, deviceBattery: 8, macLow: 30, deviceLow: 30)
+        var restored = try JSONDecoder().decode(ManualPowerPolicyContext.self, from: JSONEncoder().encode(original))
+        XCTAssertEqual(restored, original)
+        XCTAssertFalse(restored.hasNewThresholdEvent(macBattery: 31, deviceBattery: 8, macLow: 30, deviceLow: 30))
+        XCTAssertTrue(restored.hasNewThresholdEvent(macBattery: 29, deviceBattery: 8, macLow: 30, deviceLow: 30))
     }
 }

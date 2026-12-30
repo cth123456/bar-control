@@ -393,6 +393,17 @@ struct SystemMetrics: Equatable, Sendable {
 }
 
 enum SystemMetricsReader {
+    private struct Diagnostics: Sendable {
+        let gpuPercent: Double?
+        let power: HardwarePowerSample
+        let fanRPMs: [Double]
+        let gpuTemperature: Double?
+    }
+
+    private static let diagnosticsCache = BackgroundSampleCache<Bool, Diagnostics>(
+        minimumInterval: 2, label: "local.codex.BarControl.power-diagnostics"
+    )
+
     static func fetch(includeDiagnostics: Bool = true) async -> SystemMetrics {
         await Task.detached(priority: .utility) {
             read(includeDiagnostics: includeDiagnostics)
@@ -402,7 +413,6 @@ enum SystemMetricsReader {
     static func read(includeDiagnostics: Bool = true) -> SystemMetrics {
         let battery = registryProperties(className: "AppleSmartBattery")
         let pack = registryProperties(className: "AppleSmartBatteryPack")
-        let gpu = includeDiagnostics ? registryProperties(className: "AGXAccelerator") : [:]
 
         let telemetry = dictionary(battery["PowerTelemetryData"])
         let distribution = dictionary(battery["PowerDistribution"])
@@ -437,12 +447,18 @@ enum SystemMetricsReader {
             return raw > 200 ? raw / 10 - 273.15 : raw / 10
         }
 
-        let gpuPercent = includeDiagnostics
-            ? gpuUsagePercent(dictionary(gpu["PerformanceStatistics"]))
-            : nil
-        let hardwarePower = includeDiagnostics ? PowerTelemetrySampler.shared.read() : .unavailable
-        let fanRPMs = includeDiagnostics ? readFanRPMs() : []
-        let gpuTemperature = includeDiagnostics ? readGPUTemperature() : nil
+        // IOReport, SMC and process-energy reads are optional diagnostics, not
+        // prerequisites for rendering current adapter/battery/USB wattages.
+        let diagnostics = includeDiagnostics ? diagnosticsCache.read(key: true) { _ in
+            let gpu = registryProperties(className: "AGXAccelerator")
+            return Diagnostics(
+                gpuPercent: gpuUsagePercent(dictionary(gpu["PerformanceStatistics"])),
+                power: PowerTelemetrySampler.shared.read(),
+                fanRPMs: readFanRPMs(),
+                gpuTemperature: readGPUTemperature()
+            )
+        } : nil
+        let hardwarePower = diagnostics?.power ?? .unavailable
         let devices = usbDevices()
         let iPads = devices.filter { $0.name.lowercased().contains("ipad") }
         let registryBatteryPercent = iPads.count == 1 ? iPads.first?.batteryPercent : nil
@@ -460,7 +476,7 @@ enum SystemMetricsReader {
             batteryPercent: number(battery["CurrentCapacity"]).map { Int($0.rounded()) },
             batteryTemperature: temperature,
             memoryPercent: includeDiagnostics ? memoryUsagePercent() : nil,
-            gpuPercent: gpuPercent,
+            gpuPercent: diagnostics?.gpuPercent,
             usbOutputs: decodePowerOutputs(
                 raw: battery["PowerOutDetails"],
                 usbDevices: devices
@@ -468,8 +484,8 @@ enum SystemMetricsReader {
             cpuWatts: hardwarePower.cpuWatts,
             gpuWatts: hardwarePower.gpuWatts,
             processPower: hardwarePower.processes,
-            fanRPMs: fanRPMs,
-            gpuTemperature: gpuTemperature,
+            fanRPMs: diagnostics?.fanRPMs ?? [],
+            gpuTemperature: diagnostics?.gpuTemperature,
             externalBatteryPercent: externalBatteryPercent,
             batteryIsCharging: boolean(battery["IsCharging"])
         )

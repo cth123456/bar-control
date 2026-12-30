@@ -30,6 +30,7 @@ enum PowerFlowPolicyStore {
     static let autoReturnEnabledKey = "deviceAutoReturnEnabled.v1"
     static let manualOverrideKey = "powerFlowManualOverride.v1"
     static let manualBaseDevicePercentKey = "powerFlowManualBaseDevicePercent.v1"
+    static let manualContextKey = "powerFlowManualContext.v1"
 
     enum ChargeControlMode: Int {
         case followSystem = 0
@@ -144,6 +145,29 @@ enum PowerFlowPolicyStore {
         set { UserDefaults.standard.set(newValue, forKey: manualOverrideKey) }
     }
 
+    static var manualContext: ManualPowerPolicyContext? {
+        get {
+            guard let data = UserDefaults.standard.data(forKey: manualContextKey) else { return nil }
+            return try? JSONDecoder().decode(ManualPowerPolicyContext.self, from: data)
+        }
+        set {
+            if let newValue, let data = try? JSONEncoder().encode(newValue) {
+                UserDefaults.standard.set(data, forKey: manualContextKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: manualContextKey)
+            }
+        }
+    }
+
+    static func recordManualSelection(macBattery: Int?, deviceBattery: Int?) {
+        manualContext = ManualPowerPolicyContext(
+            macBattery: macBattery, deviceBattery: deviceBattery,
+            macLow: macLowPercent, deviceLow: deviceLowPercent
+        )
+        manualBaseDevicePercent = deviceBattery
+        manualOverride = true
+    }
+
     /// 手动选择时外接设备的电量；只有之后从阈值下升到阈值上才触发自动回切。
     static var manualBaseDevicePercent: Int? {
         get {
@@ -211,6 +235,31 @@ enum PowerFlowPolicyStore {
     }
 }
 
+/// Conditions already true when the user clicks are not new automatic events.
+/// Unknown readings do not count as threshold crossings. Each side establishes
+/// its baseline when first readable, and survives app restarts via the store.
+struct ManualPowerPolicyContext: Codable, Equatable, Sendable {
+    private var macWasLow: Bool?
+    private var deviceWasLow: Bool?
+
+    init(macBattery: Int?, deviceBattery: Int?, macLow: Int, deviceLow: Int) {
+        macWasLow = macBattery.map { $0 < macLow }
+        deviceWasLow = deviceBattery.map { $0 < deviceLow }
+    }
+
+    mutating func hasNewThresholdEvent(
+        macBattery: Int?, deviceBattery: Int?, macLow: Int, deviceLow: Int
+    ) -> Bool {
+        let macIsLow = macBattery.map { $0 < macLow }
+        let deviceIsLow = deviceBattery.map { $0 < deviceLow }
+        let macChanged = macWasLow != nil && macIsLow != nil && macWasLow != macIsLow
+        let deviceChanged = deviceWasLow != nil && deviceIsLow != nil && deviceWasLow != deviceIsLow
+        if let macIsLow { macWasLow = macIsLow }
+        if let deviceIsLow { deviceWasLow = deviceIsLow }
+        return macChanged || deviceChanged
+    }
+}
+
 enum ChargingLimitConstants {
     /// Native macOS MCL floor. Custom mode has a separate privileged path below it.
     static let minimumHoldPercent = 80
@@ -250,11 +299,6 @@ extension PowerFlowPolicy {
     /// 谁的电量最低就优先保谁：本机低 → 优先充电；
     /// 只有外接设备低 → 优先放电；都低 → 优先保本机并提示；
     /// 都回到阈值以上 → 回负载均衡。
-    /// 手动选择优先：电量都正常时保持用户选择；只有自动规则有明确动作时才让位。
-    static func shouldHoldManualSelection(manualOverride: Bool, priority: LowBatteryPriority) -> Bool {
-        manualOverride && priority == .keep
-    }
-
     static func lowBatteryPriority(
         macBattery: Int?,
         deviceBattery: Int?,

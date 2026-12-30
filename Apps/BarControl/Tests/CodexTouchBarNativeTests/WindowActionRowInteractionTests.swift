@@ -42,4 +42,34 @@ final class WindowActionRowInteractionTests: XCTestCase {
         row.mouseDown(with: event!)
         XCTAssertTrue(target.fired)
     }
+
+    func testPowerThresholdCardFiresItsAction() {
+        let target = Target()
+        let card = PowerThresholdCardView(
+            frame: NSRect(x: 0, y: 0, width: 280, height: 86),
+            title: "本机低电量阈值",
+            subtitle: "低于该比例切到「优先充电」",
+            value: "30%",
+            symbol: "laptopcomputer",
+            target: target,
+            action: #selector(Target.fire)
+        )
+        card.layoutSubtreeIfNeeded()
+        XCTAssertTrue(card.hitTest(NSPoint(x: 140, y: 42)) === card)
+
+        let event = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        )
+        XCTAssertNotNil(event)
+        card.mouseDown(with: event!)
+        XCTAssertTrue(target.fired)
+    }
 }

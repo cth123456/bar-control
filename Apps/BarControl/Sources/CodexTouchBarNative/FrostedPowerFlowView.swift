@@ -322,9 +322,9 @@ final class PowerFlowPanelView: NSView {
     @objc private func policyStripChanged(_ sender: NSSegmentedControl) {
         guard let policy = PowerFlowPolicy(rawValue: sender.selectedSegment) else { return }
         PowerFlowPolicyStore.current = policy
-        PowerFlowPolicyStore.manualOverride = true
-        PowerFlowPolicyStore.manualBaseDevicePercent = metrics.externalBatteryPercent
-        ChargingLimitController.shared.update(policy: policy, metrics: metrics, userInitiated: true)
+        PowerFlowPolicyStore.recordManualSelection(
+            macBattery: metrics.batteryPercent, deviceBattery: metrics.externalBatteryPercent
+        )
         AppLog.write("power policy selected=\(policy.title)")
         onPolicyChange?(policy)
     }
@@ -1395,7 +1395,7 @@ final class FrostedPowerFlowView: NSView {
             sourcePath,
             bounds: svgRect(45, 90, 163, 394),
             tint: NSColor.white,
-            tintStrength: 0.06,
+            tintStrength: 0.04,
             isFlow: false
         )
         drawCompactSourceIcon()
@@ -1511,7 +1511,7 @@ final class FrostedPowerFlowView: NSView {
             isFlow: false
         )
         let symbolName = isBattery ? "battery.100percent.bolt" : "laptopcomputer"
-        let color: NSColor = isBattery ? .systemGreen : .systemBlue
+        let color: NSColor = isBattery ? Self.iconGreen : Self.iconBlue
         let iconSize = Self.secondLevelIconSize(forCardHeight: layout.cardRect.height)
         if let image = symbolImage(symbolName, pointSize: iconSize, color: color) {
             drawSymbol(
@@ -1729,8 +1729,8 @@ final class FrostedPowerFlowView: NSView {
             NSGraphicsContext.restoreGraphicsState()
             stroke(
                 outline,
-                color: NSColor.black.withAlphaComponent(isDarkAppearance ? 0.20 : 0.11),
-                width: 2.5
+                color: NSColor.black.withAlphaComponent(isDarkAppearance ? 0.16 : 0.09),
+                width: 2.4
             )
             stroke(
                 outline,
@@ -1744,8 +1744,8 @@ final class FrostedPowerFlowView: NSView {
             maximumY: layouts.map { $0.end.y + $0.endWidth / 2 }.max() ?? 0,
             radius: Design.flowCornerRadius,
             side: .destination,
-            outerWidth: 2.5,
-            innerWidth: 1.1
+            outerWidth: 2.4,
+            innerWidth: 1.15
         )
     }
 
@@ -1766,7 +1766,7 @@ final class FrostedPowerFlowView: NSView {
             drawReferenceCard(path, bounds: layout.cardRect, green: layout.kind == .battery)
         }
         let symbolName = layout.kind == .battery ? batterySymbol : "powerplug.fill"
-        let color: NSColor = layout.kind == .battery ? .systemGreen : .systemOrange
+        let color: NSColor = layout.kind == .battery ? Self.iconGreen : Self.iconOrange
         let iconSize = Self.secondLevelIconSize(forCardHeight: layout.cardRect.height)
         guard let image = symbolImage(symbolName, pointSize: iconSize, color: color) else { return }
         let card = layout.cardRect
@@ -1838,7 +1838,7 @@ final class FrostedPowerFlowView: NSView {
             drawReferenceCard(path, bounds: rect, green: true)
         }
         let iconSize = Self.secondLevelIconSize(forCardHeight: rect.height)
-        if let image = symbolImage("laptopcomputer", pointSize: iconSize, color: .systemBlue) {
+        if let image = symbolImage("laptopcomputer", pointSize: iconSize, color: Self.iconBlue) {
             drawSymbol(
                 image,
                 centeredAt: NSPoint(x: rect.midX, y: rect.midY + iconSize * 0.62),
@@ -2082,8 +2082,9 @@ final class FrostedPowerFlowView: NSView {
         drawGradient(
             in: path,
             gradient: NSGradient(colorsAndLocations:
-                (adaptiveModuleSurfaceTop, 0.0),
-                (adaptiveModuleSurfaceBase, 0.52),
+                (adaptiveModuleSurfaceHighlight, 0.0),
+                (adaptiveModuleSurfaceTop, 0.16),
+                (adaptiveModuleSurfaceBase, 0.58),
                 (adaptiveModuleSurfaceBottom, 1.0)
             ),
             from: NSPoint(x: bounds.midX, y: bounds.maxY),
@@ -2099,10 +2100,10 @@ final class FrostedPowerFlowView: NSView {
         NSGraphicsContext.saveGraphicsState()
         let shadow = NSShadow()
         shadow.shadowColor = NSColor.black.withAlphaComponent(
-            isDarkAppearance ? 0.34 : (isFlow ? 0.20 : 0.17)
+            isDarkAppearance ? 0.30 : (isFlow ? 0.16 : 0.14)
         )
         shadow.shadowOffset = NSSize(width: 0, height: isDarkAppearance ? -4 : -6)
-        shadow.shadowBlurRadius = isDarkAppearance ? 12 : (isFlow ? 22 : 20)
+        shadow.shadowBlurRadius = isDarkAppearance ? 11 : (isFlow ? 19 : 17)
         shadow.set()
         adaptiveModuleSurfaceBase.setFill()
         path.fill()
@@ -2113,18 +2114,18 @@ final class FrostedPowerFlowView: NSView {
         stroke(
             path,
             color: adaptiveModuleOuterRim,
-            width: 3.0
+            width: 2.4
         )
         stroke(
             path,
             color: adaptiveModuleInnerRim,
-            width: 1.35
+            width: 1.1
         )
     }
 
     private func drawCompactSourceIcon() {
         let symbol = metrics.externalPower ? "powerplug.fill" : batterySymbol
-        let color: NSColor = metrics.externalPower ? .systemOrange : .systemGreen
+        let color: NSColor = metrics.externalPower ? Self.iconOrange : Self.iconGreen
         if let image = symbolImage(symbol, pointSize: 58, color: color) {
             drawSymbol(
                 image,
@@ -2137,7 +2138,7 @@ final class FrostedPowerFlowView: NSView {
 
     /// 紧凑布局同样保持「图标在上、电量百分比在下」，避免只剩一个光秃秃的电池。
     private func drawCompactBatteryIcon() {
-        let color = NSColor.systemGreen
+        let color = Self.iconGreen
         let symbol = symbolImage("battery.100percent.bolt", pointSize: 62, color: color)
             ?? symbolImage("battery.100percent", pointSize: 62, color: color)
         if let symbol {
@@ -2154,7 +2155,7 @@ final class FrostedPowerFlowView: NSView {
     }
 
     private func drawCompactLaptopIcon() {
-        if let image = symbolImage("laptopcomputer", pointSize: 62, color: .systemBlue) {
+        if let image = symbolImage("laptopcomputer", pointSize: 62, color: Self.iconBlue) {
             drawSymbol(image, centeredAt: svgPoint(1177, 455), maximumSize: 67, rotated: false)
         }
     }
@@ -2600,18 +2601,13 @@ final class FrostedPowerFlowView: NSView {
             )
             stroke(
                 outline,
-                color: NSColor.black.withAlphaComponent(isDarkAppearance ? 0.20 : 0.11),
-                width: 3.0
+                color: NSColor.black.withAlphaComponent(isDarkAppearance ? 0.16 : 0.09),
+                width: 2.8
             )
             stroke(
                 outline,
                 color: adaptiveModuleInnerRim,
-                width: 1.3
-            )
-            stroke(
-                outline,
-                color: adaptiveModuleInnerRim,
-                width: 0.7
+                width: 1.15
             )
         }
 
@@ -2621,8 +2617,8 @@ final class FrostedPowerFlowView: NSView {
             maximumY: layouts.map { $0.start.y + $0.startWidth / 2 }.max() ?? 0,
             radius: Design.flowCornerRadius,
             side: .source,
-            outerWidth: 3.0,
-            innerWidth: 1.3
+            outerWidth: 2.8,
+            innerWidth: 1.25
         )
     }
 
@@ -2672,11 +2668,10 @@ final class FrostedPowerFlowView: NSView {
         )
         stroke(
             path,
-            color: NSColor.black.withAlphaComponent(isDarkAppearance ? 0.20 : 0.11),
+            color: NSColor.black.withAlphaComponent(isDarkAppearance ? 0.16 : 0.09),
             width: outerWidth
         )
         stroke(path, color: adaptiveModuleInnerRim, width: innerWidth)
-        stroke(path, color: adaptiveModuleInnerRim, width: 0.7)
     }
 
     private func outputRibbonLayouts(
@@ -3066,15 +3061,10 @@ final class FrostedPowerFlowView: NSView {
         NSGraphicsContext.restoreGraphicsState()
         stroke(
             outline,
-            color: NSColor.black.withAlphaComponent(isDarkAppearance ? 0.20 : 0.11),
+            color: NSColor.black.withAlphaComponent(isDarkAppearance ? 0.16 : 0.09),
             width: strokeWidth + 1.2
         )
         stroke(outline, color: strokeColor, width: strokeWidth)
-        stroke(
-            outline,
-            color: adaptiveModuleInnerRim,
-            width: 0.55
-        )
     }
 
     private func drawSecondLevelCard(_ layout: MainRibbonLayout) {
@@ -3093,7 +3083,7 @@ final class FrostedPowerFlowView: NSView {
         let symbolName = layout.kind == .battery
             ? "battery.100percent.bolt"
             : "laptopcomputer"
-        let color: NSColor = layout.kind == .battery ? .systemGreen : .systemBlue
+        let color: NSColor = layout.kind == .battery ? Self.iconGreen : Self.iconBlue
         let iconSize = Self.secondLevelIconSize(forCardHeight: layout.cardRect.height)
         guard let image = symbolImage(symbolName, pointSize: iconSize, color: color) else { return }
         let card = layout.cardRect
@@ -3358,38 +3348,43 @@ final class FrostedPowerFlowView: NSView {
         bounds: NSRect,
         radius: CGFloat
     ) {
-        adaptiveModuleSurfaceBase.setFill()
-        path.fill()
-        drawGradient(
-            in: path,
-            gradient: NSGradient(colorsAndLocations:
-                (adaptiveModuleSurfaceTop, 0.0),
-                (adaptiveModuleSurfaceBase, 0.46),
-                (adaptiveModuleSurfaceBottom, 1.0)
-            ),
-            from: NSPoint(x: bounds.midX, y: bounds.maxY),
-            to: NSPoint(x: bounds.midX, y: bounds.minY)
+        drawLiquidGlassCardSurface(
+            path,
+            bounds: bounds,
+            tint: NSColor.white,
+            tintStrength: 0.06,
+            shadowStrength: 0.82
         )
 
         let outline = rightConnectedCardOutline(bounds, radius: radius)
-        NSGraphicsContext.saveGraphicsState()
-        let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(isDarkAppearance ? 0.28 : 0.12)
-        shadow.shadowOffset = NSSize(width: 0, height: isDarkAppearance ? -3 : -5)
-        shadow.shadowBlurRadius = isDarkAppearance ? 8 : 14
-        shadow.set()
-        stroke(outline, color: adaptiveModuleOuterRim, width: 3.0)
-        NSGraphicsContext.restoreGraphicsState()
-        stroke(outline, color: adaptiveModuleOuterRim, width: 3.0)
-        stroke(outline, color: adaptiveModuleInnerRim, width: 1.25)
+        stroke(outline, color: adaptiveModuleOuterRim, width: 2.4)
+        stroke(outline, color: adaptiveModuleInnerRim, width: 1.1)
     }
 
     private func drawReferenceCard(_ path: NSBezierPath, bounds: NSRect, green: Bool) {
+        drawLiquidGlassCardSurface(
+            path,
+            bounds: bounds,
+            tint: green ? Self.color(0x9DDDBF) : NSColor.white,
+            tintStrength: green ? 0.24 : 0.06,
+            shadowStrength: 0.92
+        )
+    }
+
+    private func drawLiquidGlassCardSurface(
+        _ path: NSBezierPath,
+        bounds: NSRect,
+        tint: NSColor,
+        tintStrength: CGFloat,
+        shadowStrength: CGFloat
+    ) {
         NSGraphicsContext.saveGraphicsState()
         let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(isDarkAppearance ? 0.36 : 0.17)
-        shadow.shadowOffset = NSSize(width: 0, height: isDarkAppearance ? -3 : -6)
-        shadow.shadowBlurRadius = isDarkAppearance ? 8 : 18
+        shadow.shadowColor = NSColor.black.withAlphaComponent(
+            (isDarkAppearance ? 0.32 : 0.15) * shadowStrength
+        )
+        shadow.shadowOffset = NSSize(width: 0, height: isDarkAppearance ? -3 : -5)
+        shadow.shadowBlurRadius = isDarkAppearance ? 9 : 16
         shadow.set()
         adaptiveModuleSurfaceBase.setFill()
         path.fill()
@@ -3398,8 +3393,9 @@ final class FrostedPowerFlowView: NSView {
         drawGradient(
             in: path,
             gradient: NSGradient(colorsAndLocations:
-                (adaptiveModuleSurfaceTop, 0.0),
-                (adaptiveModuleSurfaceBase, 0.46),
+                (adaptiveModuleSurfaceHighlight, 0.0),
+                (adaptiveModuleSurfaceTop, 0.16),
+                (adaptiveModuleSurfaceBase, 0.58),
                 (adaptiveModuleSurfaceBottom, 1.0)
             ),
             from: NSPoint(x: bounds.midX, y: bounds.maxY),
@@ -3408,21 +3404,21 @@ final class FrostedPowerFlowView: NSView {
         stroke(
             path,
             color: adaptiveModuleOuterRim,
-            width: 3.0
+            width: 2.4
         )
         stroke(
             path,
             color: adaptiveModuleInnerRim,
-            width: 1.25
+            width: 1.1
         )
     }
 
     private func drawGlassShadow(_ path: NSBezierPath) {
         NSGraphicsContext.saveGraphicsState()
         let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(isDarkAppearance ? 0.32 : 0.18)
-        shadow.shadowOffset = NSSize(width: 0, height: isDarkAppearance ? -3 : -5)
-        shadow.shadowBlurRadius = isDarkAppearance ? 9 : 16
+        shadow.shadowColor = NSColor.black.withAlphaComponent(isDarkAppearance ? 0.28 : 0.14)
+        shadow.shadowOffset = NSSize(width: 0, height: isDarkAppearance ? -3 : -4)
+        shadow.shadowBlurRadius = isDarkAppearance ? 8 : 13
         shadow.set()
         adaptiveModuleSurfaceBase.setFill()
         path.fill()
@@ -3434,37 +3430,44 @@ final class FrostedPowerFlowView: NSView {
     /// shadow to it still shadows every closed child edge and exposes the
     /// otherwise invisible boundary between adjacent branches.
     private func drawGlassFill(_ path: NSBezierPath) {
-        adaptiveModuleSurfaceBase.setFill()
-        path.fill()
-    }
-
-    private func drawGlassSheen(_ path: NSBezierPath, strength: CGFloat = 1) {
         let bounds = path.bounds
         drawGradient(
             in: path,
             gradient: NSGradient(colorsAndLocations:
-                (NSColor.white.withAlphaComponent(0.30 * strength), 0.0),
-                (NSColor.white.withAlphaComponent(0.12 * strength), 0.28),
-                (NSColor.white.withAlphaComponent(0.035 * strength), 0.66),
-                (NSColor.white.withAlphaComponent(0.14 * strength), 1.0)
+                (adaptiveModuleSurfaceHighlight, 0.0),
+                (adaptiveModuleSurfaceTop, 0.16),
+                (adaptiveModuleSurfaceBase, 0.58),
+                (adaptiveModuleSurfaceBottom, 1.0)
             ),
             from: NSPoint(x: bounds.midX, y: bounds.maxY),
             to: NSPoint(x: bounds.midX, y: bounds.minY)
         )
     }
 
+    private func drawGlassSheen(_ path: NSBezierPath, strength: CGFloat = 1) {
+        NSGraphicsContext.saveGraphicsState()
+        path.addClip()
+        let bounds = path.bounds
+        NSGradient(colorsAndLocations:
+            (NSColor.white.withAlphaComponent(0.30 * strength), 0.0),
+            (NSColor.white.withAlphaComponent(0.12 * strength), 0.28),
+            (NSColor.white.withAlphaComponent(0.035 * strength), 0.66),
+            (NSColor.white.withAlphaComponent(0.14 * strength), 1.0)
+        )?.draw(
+            from: NSPoint(x: bounds.midX, y: bounds.maxY),
+            to: NSPoint(x: bounds.midX, y: bounds.minY),
+            options: []
+        )
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
     private func drawGlassRim(_ path: NSBezierPath, tint: NSColor) {
         stroke(
             path,
             color: adaptiveModuleOuterRim,
-            width: 3.0
+            width: 2.4
         )
-        stroke(path, color: adaptiveModuleInnerRim, width: 1.3)
-        stroke(
-            path,
-            color: adaptiveModuleInnerRim,
-            width: 0.7
-        )
+        stroke(path, color: adaptiveModuleInnerRim, width: 1.1)
     }
 
     private func drawGradient(
@@ -3487,13 +3490,13 @@ final class FrostedPowerFlowView: NSView {
 
     private func drawReferencePlugOrBatteryIcon() {
         guard metrics.externalPower else {
-            if let image = symbolImage(batterySymbol, pointSize: 72, color: .systemGreen) {
+            if let image = symbolImage(batterySymbol, pointSize: 72, color: Self.iconGreen) {
                 drawSymbol(image, centeredAt: svgPoint(101, 278), maximumSize: 80, rotated: false)
             }
             return
         }
 
-        let color = NSColor.systemOrange.withAlphaComponent(isDarkAppearance ? 0.92 : 0.82)
+        let color = Self.iconOrange
         color.setFill()
         NSBezierPath(roundedRect: svgRect(90, 242, 8, 24), xRadius: 4, yRadius: 4).fill()
         NSBezierPath(roundedRect: svgRect(107, 242, 8, 24), xRadius: 4, yRadius: 4).fill()
@@ -3535,7 +3538,7 @@ final class FrostedPowerFlowView: NSView {
     }
 
     private func drawReferenceBatteryIcon() {
-        let color = NSColor.systemGreen
+        let color = Self.iconGreen
         let outer = NSBezierPath(roundedRect: svgRect(606, 181, 67, 34), xRadius: 9, yRadius: 9)
         stroke(outer, color: color, width: 3.5)
 
@@ -3564,7 +3567,7 @@ final class FrostedPowerFlowView: NSView {
     }
 
     private func drawReferenceLaptopIcon() {
-        let color = NSColor.systemBlue
+        let color = Self.iconBlue
         let screen = NSBezierPath(roundedRect: svgRect(615, 475, 52, 36), xRadius: 3, yRadius: 3)
         screen.lineWidth = 3.7
         color.setStroke()
@@ -3596,7 +3599,7 @@ final class FrostedPowerFlowView: NSView {
     }
 
     private func drawChipIcon(center: NSPoint) {
-        let color = referenceNeutralIconColor
+        let color = Self.iconGreen
         let outer = NSBezierPath(roundedRect: svgRect(center.x - 10, center.y - 11.5, 27, 27), xRadius: 2, yRadius: 2)
         let inner = NSBezierPath(roundedRect: svgRect(center.x - 4, center.y - 5.5, 15, 15), xRadius: 1, yRadius: 1)
         for path in [outer, inner] {
@@ -3626,7 +3629,7 @@ final class FrostedPowerFlowView: NSView {
     }
 
     private func drawMonitorIcon(center: NSPoint) {
-        let color = referenceNeutralIconColor
+        let color = Self.iconBlue
         let screen = NSBezierPath(roundedRect: svgRect(center.x - 20.5, center.y - 18, 41, 27), xRadius: 2, yRadius: 2)
         screen.lineWidth = 2.5
         color.setStroke()
@@ -3644,7 +3647,7 @@ final class FrostedPowerFlowView: NSView {
     }
 
     private func drawMoreIcon(center: NSPoint) {
-        referenceNeutralIconColor.setFill()
+        Self.iconPurple.setFill()
         for x in [-13, 0, 13] as [CGFloat] {
             NSBezierPath(ovalIn: svgRect(center.x + x - 2.8, center.y - 2.8, 5.6, 5.6)).fill()
         }
@@ -4534,33 +4537,13 @@ final class FrostedPowerFlowView: NSView {
     private func drawGlassCardBackground(_ rect: NSRect) {
         let radius = min(10, rect.height * 0.30)
         let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
-
-        NSGraphicsContext.saveGraphicsState()
-        let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(isDarkAppearance ? 0.40 : 0.36)
-        shadow.shadowOffset = NSSize(width: 0, height: -2.5)
-        shadow.shadowBlurRadius = 7
-        shadow.set()
-        adaptiveModuleSurfaceBase.setFill()
-        path.fill()
-        NSGraphicsContext.restoreGraphicsState()
-
-        NSGraphicsContext.saveGraphicsState()
-        path.addClip()
-        let gradient = NSGradient(colorsAndLocations:
-            (adaptiveModuleSurfaceTop, 0.0),
-            (adaptiveModuleSurfaceBase, 0.52),
-            (adaptiveModuleSurfaceBottom, 1.0)
+        drawLiquidGlassCardSurface(
+            path,
+            bounds: rect,
+            tint: NSColor.white,
+            tintStrength: 0.06,
+            shadowStrength: 0.78
         )
-        gradient?.draw(in: rect, angle: -90)
-        NSGraphicsContext.restoreGraphicsState()
-
-        adaptiveModuleOuterRim.setStroke()
-        path.lineWidth = 1.0
-        path.stroke()
-        adaptiveModuleInnerRim.setStroke()
-        path.lineWidth = 0.5
-        path.stroke()
     }
 
     private var sourceSymbol: String {
@@ -4614,26 +4597,30 @@ final class FrostedPowerFlowView: NSView {
             : NSColor.black.withAlphaComponent(0.86)
     }
 
+    private var adaptiveModuleSurfaceHighlight: NSColor {
+        NSColor.white.withAlphaComponent(isDarkAppearance ? 0.34 : 0.88)
+    }
+
     private var adaptiveModuleSurfaceTop: NSColor {
-        NSColor.white.withAlphaComponent(isDarkAppearance ? 0.27 : 0.94)
+        NSColor.white.withAlphaComponent(isDarkAppearance ? 0.21 : 0.64)
     }
 
     private var adaptiveModuleSurfaceBase: NSColor {
-        NSColor.white.withAlphaComponent(isDarkAppearance ? 0.17 : 0.86)
+        NSColor.white.withAlphaComponent(isDarkAppearance ? 0.12 : 0.44)
     }
 
     private var adaptiveModuleSurfaceBottom: NSColor {
-        NSColor.white.withAlphaComponent(isDarkAppearance ? 0.12 : 0.76)
+        NSColor.white.withAlphaComponent(isDarkAppearance ? 0.17 : 0.50)
     }
 
     private var adaptiveModuleOuterRim: NSColor {
         isDarkAppearance
-            ? NSColor.black.withAlphaComponent(0.42)
-            : NSColor.black.withAlphaComponent(0.16)
+            ? NSColor.black.withAlphaComponent(0.38)
+            : NSColor.black.withAlphaComponent(0.14)
     }
 
     private var adaptiveModuleInnerRim: NSColor {
-        NSColor.white.withAlphaComponent(isDarkAppearance ? 0.24 : 0.82)
+        NSColor.white.withAlphaComponent(isDarkAppearance ? 0.30 : 0.90)
     }
 
     private var glassInk: NSColor {
@@ -4743,35 +4730,45 @@ final class FrostedPowerFlowView: NSView {
     private func deviceColor(for name: String) -> NSColor {
         let lower = name.lowercased()
         if lower.contains("cpu") || lower.contains("芯片") {
-            return .systemOrange
+            return Self.iconOrange
         }
         if lower.contains("gpu") {
-            return .systemPurple
+            return Self.iconPurple
         }
         if lower.contains("其他硬件") {
-            return .systemIndigo
+            return Self.iconIndigo
         }
         if lower.contains("进程") {
-            return .systemTeal
+            return Self.iconTeal
         }
         if lower.contains("ipad") || lower.contains("iphone") {
-            return .systemGreen
+            return Self.iconGreen
         }
         if lower.contains("display") || lower.contains("monitor") || lower.contains("显示器") {
-            return .systemBlue
+            return Self.iconBlue
         }
         if lower.contains("airpods") || lower.contains("耳机") {
-            return .systemPink
+            return Self.iconPink
         }
-        return .systemTeal
+        return Self.iconTeal
     }
 
     private func symbolImage(_ name: String, pointSize: CGFloat, color: NSColor) -> NSImage? {
         guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil) else { return nil }
         let configuration = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
-            .applying(NSImage.SymbolConfiguration(hierarchicalColor: color.withAlphaComponent(0.88)))
+            .applying(NSImage.SymbolConfiguration(hierarchicalColor: color))
         return image.withSymbolConfiguration(configuration)
     }
+
+    // Saturated, high-contrast icon accents that stay readable on both the
+    // transparent glass cards and the desktop wallpaper behind them.
+    private static let iconOrange = NSColor(srgbRed: 1.00, green: 0.24, blue: 0.00, alpha: 1)
+    private static let iconGreen = NSColor(srgbRed: 0.00, green: 0.52, blue: 0.20, alpha: 1)
+    private static let iconBlue = NSColor(srgbRed: 0.00, green: 0.22, blue: 1.00, alpha: 1)
+    private static let iconPurple = NSColor(srgbRed: 0.62, green: 0.28, blue: 0.98, alpha: 1)
+    private static let iconIndigo = NSColor(srgbRed: 0.34, green: 0.28, blue: 0.96, alpha: 1)
+    private static let iconTeal = NSColor(srgbRed: 0.00, green: 0.62, blue: 0.66, alpha: 1)
+    private static let iconPink = NSColor(srgbRed: 0.98, green: 0.20, blue: 0.52, alpha: 1)
 
     private func drawSymbol(
         _ image: NSImage,

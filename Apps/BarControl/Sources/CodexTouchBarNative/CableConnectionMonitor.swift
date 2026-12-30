@@ -74,7 +74,8 @@ final class CableConnectionMonitor: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             self.enabled = enabled
-            self.state.acknowledgeCurrent() // do not replay disabled-time events
+            // Hardware events still refresh the diagram when banners are off.
+            // Banner permission is checked at delivery, not at observation.
         }
     }
 
@@ -139,7 +140,7 @@ final class CableConnectionMonitor: @unchecked Sendable {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.pendingCheck = nil
-            let changes = self.state.takeChanges(enabled: self.enabled)
+            let changes = self.state.takeChanges(enabled: true)
             guard !changes.isEmpty else { return }
             AppLog.write("cable watch changes attached=\(changes.attached) detached=\(changes.detached)")
             DispatchQueue.main.async { [weak self] in self?.onEvent?(changes) }

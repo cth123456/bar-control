@@ -741,6 +741,10 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     private var metricsFetchStartedAt: Date?
     private var metricsRefreshGeneration: UInt64 = 0
     private var activeMetricsReaders = 0
+    private var metricsRefreshPending = false
+    private var lastAcceptedMetricsStartedAt = Date.distantPast
+    private var cableTopologyGeneration: UInt64 = 0
+    private var interfaceSpecsRefreshing = false
     private var lastPanelMetricsAt: Date?
     private var didCreateVisibleItem = false
     private var lastLoggedStatus = ""
@@ -792,7 +796,6 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         UserDefaults.standard.register(defaults: [CableConnectionMonitor.enabledKey: true])
         cableConnectionMonitor.onEvent = { [weak self] changes in
             Task { @MainActor [weak self] in
-                guard UserDefaults.standard.bool(forKey: CableConnectionMonitor.enabledKey) else { return }
                 self?.handleCableConnectionChanges(changes)
             }
         }
@@ -2869,8 +2872,9 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         AppLog.write("device auto-return=\(next)")
     }
 
-    @objc private func showLowBatteryThresholdMenu(_ row: WindowActionRow) {
-        let isMac = row.identifier?.rawValue != "deviceLowThreshold"
+    @objc private func showLowBatteryThresholdMenu(_ sender: AnyObject) {
+        guard let senderView = sender as? NSView else { return }
+        let isMac = senderView.identifier?.rawValue != "deviceLowThreshold"
         let menu = NSMenu()
         for value in [20, 25, 30, 35, 40, 50] {
             let item = NSMenuItem(
@@ -2885,20 +2889,19 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             item.state = current == value ? .on : .off
             menu.addItem(item)
         }
-        menu.popUp(positioning: nil, at: NSPoint(x: row.bounds.width - 80, y: 4), in: row)
+        menu.popUp(positioning: nil, at: NSPoint(x: senderView.bounds.width - 80, y: 4), in: senderView)
     }
 
     @objc private func selectLowBatteryThreshold(_ sender: NSMenuItem) {
         if (sender.representedObject as? String) == "mac" {
             PowerFlowPolicyStore.macLowPercent = sender.tag
-            settingsRows["macLowThreshold"]?.setValueText("\(sender.tag)%", symbol: "laptopcomputer", animated: false)
         } else {
             PowerFlowPolicyStore.deviceLowPercent = sender.tag
-            settingsRows["deviceLowThreshold"]?.setValueText("\(sender.tag)%", symbol: "ipad", animated: false)
         }
         AppLog.write(
             "low battery threshold mac=\(PowerFlowPolicyStore.macLowPercent) device=\(PowerFlowPolicyStore.deviceLowPercent)"
         )
+        MenuDetailWindowController.shared.updateIfVisible { self.makeSettingsWindowBody() }
     }
 
     private func reloadComponentSettings() {
@@ -2919,6 +2922,19 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             deviceBattery: metrics.externalBatteryPercent
         )
         if PowerFlowPolicyStore.manualOverride {
+            var context = PowerFlowPolicyStore.manualContext ?? ManualPowerPolicyContext(
+                macBattery: metrics.batteryPercent, deviceBattery: metrics.externalBatteryPercent,
+                macLow: PowerFlowPolicyStore.macLowPercent,
+                deviceLow: PowerFlowPolicyStore.deviceLowPercent
+            )
+            let newThresholdEvent = context.hasNewThresholdEvent(
+                macBattery: metrics.batteryPercent, deviceBattery: metrics.externalBatteryPercent,
+                macLow: PowerFlowPolicyStore.macLowPercent,
+                deviceLow: PowerFlowPolicyStore.deviceLowPercent
+            )
+            if PowerFlowPolicyStore.manualContext != context {
+                PowerFlowPolicyStore.manualContext = context
+            }
             let threshold = PowerFlowPolicyStore.autoReturnThreshold
             let currentDevicePercent = metrics.externalBatteryPercent
             let crossedThreshold = PowerFlowPolicyStore.manualBaseDevicePercent.map { base in
@@ -2931,13 +2947,14 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
                 PowerFlowPolicyStore.manualOverride = false
                 PowerFlowPolicyStore.manualBaseDevicePercent = nil
                 AppLog.write("power policy manual override cleared: device reached threshold")
-            } else if PowerFlowPolicy.shouldHoldManualSelection(manualOverride: true, priority: priority) {
+            } else if !newThresholdEvent {
                 return
             } else {
                 PowerFlowPolicyStore.manualOverride = false
                 PowerFlowPolicyStore.manualBaseDevicePercent = nil
-                AppLog.write("power policy manual override cleared by auto rule")
+                AppLog.write("power policy manual override cleared: new battery threshold event")
             }
+            PowerFlowPolicyStore.manualContext = nil
         }
         let next: PowerFlowPolicy
         let reason: String
@@ -4972,20 +4989,6 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
                     symbolOff: "arrow.uturn.backward.circle",
                     value: nil,
                     toggle: true, on: PowerFlowPolicyStore.autoReturnEnabled),
-            RowSpec(id: "macLowThreshold", title: "本机低电量阈值",
-                    subtitle: "低于该比例切到「优先充电」",
-                    action: #selector(self.showLowBatteryThresholdMenu(_:)),
-                    symbol: "laptopcomputer",
-                    symbolOff: nil,
-                    value: "\(PowerFlowPolicyStore.macLowPercent)%",
-                    toggle: false, on: false),
-            RowSpec(id: "deviceLowThreshold", title: "外接设备低电量阈值",
-                    subtitle: "低于该比例切到「优先放电」给设备补电",
-                    action: #selector(self.showLowBatteryThresholdMenu(_:)),
-                    symbol: "ipad",
-                    symbolOff: nil,
-                    value: "\(PowerFlowPolicyStore.deviceLowPercent)%",
-                    toggle: false, on: false),
             RowSpec(id: "chargeControlMode", title: "自定义充电区间",
                     subtitle: customChargeMode
                         ? "单独设置 50–100% 区间；系统优化充电可能干扰此模式"
@@ -5389,9 +5392,6 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
                 row.addSubview(idleValue)
                 automaticIdleBrightnessValue = idleValue
             }
-            if spec.id == "macLowThreshold" || spec.id == "deviceLowThreshold" {
-                row.identifier = NSUserInterfaceItemIdentifier(spec.id)
-            }
             if spec.id == "balanced" {
                 let rangeSlider = ChargingRangeSlider(
                     lower: PowerFlowPolicyStore.balancedLowerPercent,
@@ -5418,6 +5418,47 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             }
             pane.addSubview(row)
             y += rowHeight + 8
+
+            // 低电量策略的两个阈值不再挤在普通列表里，放到开关卡下面并列展示。
+            // 这样用户一眼能看到“本机 / 外接设备”各自的百分比，同时仍沿用原来的点击菜单。
+            if group.0 == "电源", spec.id == "deviceAutoReturn" {
+                let gap: CGFloat = 12
+                let cardHeight: CGFloat = 86
+                let cardWidth = max(120, (contentWidth - gap) / 2)
+                let macCard = PowerThresholdCardView(
+                    frame: NSRect(x: 0, y: y, width: cardWidth, height: cardHeight),
+                    title: "本机低电量阈值",
+                    subtitle: "低于该比例切到「优先充电」",
+                    value: "\(PowerFlowPolicyStore.macLowPercent)%",
+                    symbol: "laptopcomputer",
+                    target: self,
+                    action: #selector(self.showLowBatteryThresholdMenu(_:))
+                )
+                macCard.identifier = NSUserInterfaceItemIdentifier("macLowThreshold")
+                pane.addSubview(macCard)
+
+                let deviceCard = PowerThresholdCardView(
+                    frame: NSRect(x: cardWidth + gap, y: y, width: cardWidth, height: cardHeight),
+                    title: "外接设备低电量阈值",
+                    subtitle: "低于该比例切到「优先放电」给设备补电",
+                    value: "\(PowerFlowPolicyStore.deviceLowPercent)%",
+                    symbol: "ipad",
+                    target: self,
+                    action: #selector(self.showLowBatteryThresholdMenu(_:))
+                )
+                deviceCard.identifier = NSUserInterfaceItemIdentifier("deviceLowThreshold")
+                pane.addSubview(deviceCard)
+                y += cardHeight + 8
+
+                let note = NSTextField(labelWithString: "两个阈值可以分别调整；自动切换关闭后，不会因为电量变化擅自改变当前手动策略。")
+                note.font = .systemFont(ofSize: 11)
+                note.textColor = .secondaryLabelColor
+                note.lineBreakMode = .byWordWrapping
+                note.frame = NSRect(x: 3, y: y, width: contentWidth - 6, height: 18)
+                note.autoresizingMask = [.width]
+                pane.addSubview(note)
+                y += note.frame.height + 8
+            }
 
             if isInline && expanded {
                 let inline = makeSettingsInlineContent(id: spec.id, width: contentWidth - 20)
@@ -5518,13 +5559,31 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     }
 
     private func handleCableConnectionChanges(_ changes: CablePortChanges) {
+        cableTopologyGeneration &+= 1
+        let topology = cableTopologyGeneration
+        interfaceSpecsReadAt = .distantPast
+        metricsRefreshPending = true
+        refreshSystemMetrics()
+        var detachedSnapshots: [(Int, CablePortSnapshot)] = []
         for port in changes.detached {
             cableAttachmentTokens.removeValue(forKey: port)
             guard let snapshot = cableSnapshots.removeValue(forKey: port) else {
                 AppLog.write("cable detach notification skipped port=\(port): no cached cable info")
                 continue
             }
-            postCableConnectionNotice(snapshot, attached: false, port: port)
+            detachedSnapshots.append((port, snapshot))
+        }
+        if !detachedSnapshots.isEmpty {
+            let snapshots = detachedSnapshots
+            Task { [weak self] in
+                let startedAt = Date()
+                let metrics = await SystemMetricsReader.fetch(includeDiagnostics: false)
+                guard let self, self.cableTopologyGeneration == topology else { return }
+                self.acceptPowerMetrics(metrics, startedAt: startedAt)
+                for (port, snapshot) in snapshots {
+                    self.postCableConnectionNotice(snapshot, attached: false, port: port)
+                }
+            }
         }
         for port in changes.attached {
             let token = UUID()
@@ -5539,6 +5598,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             guard let self, self.cableAttachmentTokens[port] == token else { return }
             Task { @MainActor [weak self] in
                 guard let self, self.cableAttachmentTokens[port] == token else { return }
+                let topology = self.cableTopologyGeneration
                 let specs = await Task.detached(priority: .utility) {
                     InterfaceSpecsReader.read()
                 }.value
@@ -5552,8 +5612,18 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
                     return
                 }
                 guard let portSpec else { return }
-                let metrics = await SystemMetricsReader.fetch()
+                let readStartedAt = Date()
+                let metrics = await SystemMetricsReader.fetch(includeDiagnostics: false)
                 guard self.cableAttachmentTokens[port] == token else { return }
+                guard self.cableTopologyGeneration == topology else {
+                    self.scheduleCableAttachmentSnapshot(port: port, token: token, attempt: attempt)
+                    return
+                }
+                // Apply the same real snapshot to the chart before delivering
+                // its banner; do not wait for the normal 2/10-second timer.
+                self.acceptPowerMetrics(metrics, startedAt: readStartedAt)
+                self.publishInterfaceSpecs(specs, metrics: self.systemMetrics)
+                AppLog.write("cable event panel updated port=\(port) before notification")
                 let snapshot = CablePortSnapshot(
                     port: portSpec,
                     metrics: metrics,
@@ -6239,6 +6309,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
     private func handlePowerPolicySelection(_ policy: PowerFlowPolicy) {
         let adapter = AdapterDischargeController.shared
         let metrics = systemMetrics
+        ChargingLimitController.shared.update(policy: policy, metrics: metrics, userInitiated: true)
         if PowerFlowPolicyStore.chargeControlMode == .custom {
             adapter.handlePolicySelection(policy, metrics: metrics)
             guard policy == .discharging, (metrics.batteryPercent ?? 100) < 80 else {
@@ -6334,6 +6405,7 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
             // blocked IOKit readers if the underlying system call is wedged.
             if let startedAt = metricsFetchStartedAt,
                Date().timeIntervalSince(startedAt) < 8 {
+                metricsRefreshPending = true
                 scheduleNextMetricsRefresh(interval: 2)
                 return
             }
@@ -6348,6 +6420,9 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
         metricsFetchStartedAt = Date()
         metricsRefreshGeneration &+= 1
         let generation = metricsRefreshGeneration
+        let topologyGeneration = cableTopologyGeneration
+        let readStartedAt = Date()
+        metricsRefreshPending = false
         activeMetricsReaders += 1
         let includeDiagnostics = needsDetailedMetrics
         Task { [weak self] in
@@ -6359,69 +6434,89 @@ final class TouchBarController: NSObject, NSTouchBarDelegate, NSMenuDelegate, NS
                 self.scheduleNextMetricsRefresh()
                 return
             }
-            let effective = includeDiagnostics
-                ? next
-                : next.preservingDiagnostics(from: self.systemMetrics)
-            self.systemMetrics = effective
-            PowerSleepGuard.shared.update(metrics: effective)
-            duoMenuIcon?.update(battery: effective.batteryPercent, charging: effective.showsChargingIndicator)
-            // 功率与设备走向先上屏，不等待接口/线缆详情的 IORegistry 扫描。
-            lastPanelMetricsAt = Date()
-            updateSystemMonitor()
-            powerFlowView?.metrics = effective
-            systemDetailView?.metrics = effective
-            updateMenuSummary(for: .systemMonitor)
-            let needsInterfaceSpecs = interfaceSpecsPowerState != effective.externalPower
-                || Date().timeIntervalSince(interfaceSpecsReadAt) > 30
-            if needsInterfaceSpecs {
-                let specs = await Task.detached(priority: .utility) { InterfaceSpecsReader.read() }.value
-                guard generation == self.metricsRefreshGeneration else {
-                    AppLog.write("metrics stale interface detail discarded generation=\(generation)")
-                    self.scheduleNextMetricsRefresh()
-                    return
-                }
-                interfaceSpecs = specs
-                interfaceSpecsReadAt = Date()
-                interfaceSpecsPowerState = effective.externalPower
-                cacheCurrentCableSnapshots(specs: specs, metrics: effective)
+            self.isMetricsRefreshing = false
+            self.metricsFetchStartedAt = nil
+            guard topologyGeneration == self.cableTopologyGeneration else {
+                self.scheduleNextMetricsRefresh(interval: 0)
+                return
             }
-            isMetricsRefreshing = false
-            metricsFetchStartedAt = nil
-            powerFlowView?.interfaceSpecs = interfaceSpecs
-            InterfaceDetailWindowController.shared.updateIfVisible(
-                specs: interfaceSpecs,
-                metrics: effective
-            )
-            // Auto rules only run after the panel has claimed the limit, so
-            // an externally configured limit is never overwritten silently.
-            self.applyAutomaticPowerPolicy(for: effective)
-            // Automatic low-battery policy changes must also reconcile the
-            // privileged adapter state, not only update the MCL charge cap.
-            AdapterDischargeController.shared.maintainSafety(
-                policy: PowerFlowPolicyStore.current,
-                metrics: effective
-            )
-            self.diagnoseChargerBottleneck(effective)
-            // 开启低电量自动策略时由 Bar Control 接管充电上限：
-            // 只有「优先充电」才放开到 100%，其余策略保持 80–90% / 当前电量。
-            ChargingLimitController.shared.update(
-                policy: PowerFlowPolicyStore.current,
-                metrics: effective,
-                userInitiated: false
-            )
-            self.refreshPowerMenuControls()
-            self.powerFlowView?.metrics = effective
-            let metricsKey = systemMonitorToolTip
-            if lastLoggedMetrics.isEmpty {
-                let adapter = effective.adapterLimitWatts.map { String(format: "%.1f", $0) } ?? "--"
-                let battery = effective.batteryWatts.map { String(format: "%.1f", $0) } ?? "--"
-                let input = effective.inputWatts.map { String(format: "%.1f", $0) } ?? "--"
-                let outputs = effective.usbOutputs.map { "\($0.name):\(String(format: "%.1f", $0.watts))W" }.joined(separator: ",")
-                AppLog.write("metrics \(metricsKey) adapter=\(adapter) input=\(input) battery=\(battery) usbOut=[\(outputs)] external=\(effective.externalPower) iPadBattery=\(effective.externalBatteryPercent.map(String.init) ?? "unknown")")
-            }
-            lastLoggedMetrics = metricsKey
-            self.scheduleNextMetricsRefresh()
+            self.acceptPowerMetrics(next, startedAt: readStartedAt, preserveDiagnostics: !includeDiagnostics)
+            self.refreshInterfaceSpecsIfNeeded()
+            self.scheduleNextMetricsRefresh(interval: self.metricsRefreshPending ? 0 : nil)
         }
+    }
+
+    private func acceptPowerMetrics(_ next: SystemMetrics, startedAt: Date, preserveDiagnostics: Bool = true) {
+        // A slow pre-plug sample must not overwrite a newer event sample.
+        guard startedAt >= lastAcceptedMetricsStartedAt else { return }
+        lastAcceptedMetricsStartedAt = startedAt
+        let effective = preserveDiagnostics ? next.preservingDiagnostics(from: systemMetrics) : next
+        systemMetrics = effective
+        PowerSleepGuard.shared.update(metrics: effective)
+        duoMenuIcon?.update(battery: effective.batteryPercent, charging: effective.showsChargingIndicator)
+        // 功率与设备走向先上屏，不等待接口/线缆详情的 IORegistry 扫描。
+        lastPanelMetricsAt = Date()
+        updateSystemMonitor()
+        powerFlowView?.metrics = effective
+        systemDetailView?.metrics = effective
+        updateMenuSummary(for: .systemMonitor)
+        powerFlowView?.interfaceSpecs = interfaceSpecs
+        InterfaceDetailWindowController.shared.updateIfVisible(
+            specs: interfaceSpecs,
+            metrics: effective
+        )
+        // Auto rules only run after the panel has claimed the limit, so
+        // an externally configured limit is never overwritten silently.
+        self.applyAutomaticPowerPolicy(for: effective)
+        // Automatic low-battery policy changes must also reconcile the
+        // privileged adapter state, not only update the MCL charge cap.
+        AdapterDischargeController.shared.maintainSafety(
+            policy: PowerFlowPolicyStore.current,
+            metrics: effective
+        )
+        self.diagnoseChargerBottleneck(effective)
+        // All priority modes continue to respect the configured charge cap.
+        ChargingLimitController.shared.update(
+            policy: PowerFlowPolicyStore.current,
+            metrics: effective,
+            userInitiated: false
+        )
+        self.refreshPowerMenuControls()
+        let metricsKey = systemMonitorToolTip
+        if lastLoggedMetrics.isEmpty {
+            let adapter = effective.adapterLimitWatts.map { String(format: "%.1f", $0) } ?? "--"
+            let battery = effective.batteryWatts.map { String(format: "%.1f", $0) } ?? "--"
+            let input = effective.inputWatts.map { String(format: "%.1f", $0) } ?? "--"
+            let outputs = effective.usbOutputs.map { "\($0.name):\(String(format: "%.1f", $0.watts))W" }.joined(separator: ",")
+            AppLog.write("metrics \(metricsKey) adapter=\(adapter) input=\(input) battery=\(battery) usbOut=[\(outputs)] external=\(effective.externalPower) iPadBattery=\(effective.externalBatteryPercent.map(String.init) ?? "unknown")")
+        }
+        lastLoggedMetrics = metricsKey
+    }
+
+    private func refreshInterfaceSpecsIfNeeded() {
+        guard !interfaceSpecsRefreshing,
+              interfaceSpecsPowerState != systemMetrics.externalPower
+                || Date().timeIntervalSince(interfaceSpecsReadAt) > 30 else { return }
+        interfaceSpecsRefreshing = true
+        let topology = cableTopologyGeneration
+        let startedAt = Date()
+        Task { [weak self] in
+            let specs = await Task.detached(priority: .utility) { InterfaceSpecsReader.read() }.value
+            guard let self else { return }
+            self.interfaceSpecsRefreshing = false
+            guard topology == self.cableTopologyGeneration,
+                  startedAt >= self.interfaceSpecsReadAt else { return }
+            self.publishInterfaceSpecs(specs, metrics: self.systemMetrics)
+        }
+    }
+
+    private func publishInterfaceSpecs(_ specs: InterfaceSpecs, metrics: SystemMetrics) {
+        interfaceSpecs = specs
+        interfaceSpecsReadAt = Date()
+        interfaceSpecsPowerState = metrics.externalPower
+        cacheCurrentCableSnapshots(specs: specs, metrics: metrics)
+        powerFlowView?.interfaceSpecs = specs
+        InterfaceDetailWindowController.shared.updateIfVisible(specs: specs, metrics: metrics)
     }
 
     private func scheduleNextMetricsRefresh(interval override: TimeInterval? = nil) {

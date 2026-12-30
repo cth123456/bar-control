@@ -513,3 +513,88 @@ final class WindowActionRow: NSView {
         addCursorRect(bounds, cursor: .pointingHand)
     }
 }
+
+/// 电源页低电量策略的设备阈值卡片。
+/// 与普通设置行分开，确保两个设备百分比能并列、突出显示，同时沿用同一套点击行为。
+final class PowerThresholdCardView: NSView {
+    private let titleLabel = PassthroughLabel(labelWithString: "")
+    private let subtitleLabel = PassthroughLabel(labelWithString: "")
+    private let valueLabel = PassthroughLabel(labelWithString: "")
+    private let iconView = PassthroughImageView()
+    weak var target: AnyObject?
+    private let action: Selector
+
+    init(frame: NSRect, title: String, subtitle: String, value: String,
+         symbol: String, target: AnyObject?, action: Selector) {
+        self.target = target
+        self.action = action
+        super.init(frame: frame)
+        wantsLayer = true
+
+        iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.contentTintColor = .controlAccentColor
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+
+        titleLabel.stringValue = title
+        titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        titleLabel.textColor = .labelColor
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        subtitleLabel.stringValue = subtitle
+        subtitleLabel.font = .systemFont(ofSize: 11)
+        subtitleLabel.textColor = .secondaryLabelColor
+        subtitleLabel.lineBreakMode = .byTruncatingTail
+        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        valueLabel.stringValue = value
+        valueLabel.font = .monospacedDigitSystemFont(ofSize: 19, weight: .semibold)
+        valueLabel.textColor = .labelColor
+        valueLabel.alignment = .right
+        valueLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(iconView)
+        addSubview(titleLabel)
+        addSubview(subtitleLabel)
+        addSubview(valueLabel)
+
+        NSLayoutConstraint.activate([
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            iconView.topAnchor.constraint(equalTo: topAnchor, constant: 17),
+            iconView.widthAnchor.constraint(equalToConstant: 20),
+            iconView.heightAnchor.constraint(equalToConstant: 20),
+            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 50),
+            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 14),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: valueLabel.leadingAnchor, constant: -8),
+            subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 4),
+            subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: valueLabel.leadingAnchor, constant: -8),
+            valueLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            valueLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            valueLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 54),
+        ])
+        setAccessibilityLabel("\(title)，\(value)。\(subtitle)")
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override var isFlipped: Bool { true }
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        layer?.cornerRadius = WindowDesign.cardRadius
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 0.75
+        layer?.backgroundColor = WindowDesign.cardBackground(for: effectiveAppearance).cgColor
+        layer?.borderColor = WindowDesign.cardBorder(for: effectiveAppearance).cgColor
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        _ = target?.perform(action, with: self)
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+}
