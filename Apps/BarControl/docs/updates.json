@@ -10,8 +10,8 @@
       "url": "https://github.com/cth123456/bar-control/releases/tag/v0.40.15",
       "notes": "低电量阈值改为并列卡片；手动电源策略会记住电量基线并在重启后保持；可选诊断与设备电量改为后台缓存采样，不再阻塞实时功率图。",
       "asset_url": "https://github.com/cth123456/bar-control/releases/download/v0.40.15/BarControl-0.40.15.zip",
-      "sha256": "",
-      "asset_size": 0
+      "sha256": "0983929a5ca52609d637198e52fa669123fb0d2c6e0963b8b42409b24942f4b2",
+      "asset_size": 4230101
     },
     {
       "version": "0.40.14",
